@@ -91,23 +91,24 @@ def test_allowed_pass():
 
 
 def test_status_note_gate(monkeypatch=None):
-    try:
-        import api_tiers
-    except ImportError:          # a tree without the token tier has no status route to gate
-        assert not pf.pt.hits('mast, KG 63334')
-        return
+    try:                              # operator channel: the token tier, or config.operator_token where that is absent
+        import api_tiers as mod
+        name, fake, hdr = 'token_valid', (lambda t: True), {}
+    except ImportError:
+        import config as mod
+        name, fake, hdr = 'operator_token', (lambda: 'op'), {'X-Operator-Token': 'op'}
     c = _client()
     rid = c.post('/api/v1/flags', json={**POS, 'note': 'ok'}).get_json()['id']
-    old = api_tiers.token_valid
-    api_tiers.token_valid = lambda t: True
+    old = getattr(mod, name)
+    setattr(mod, name, fake)
     try:
-        r = c.post(f'/api/v1/flags/{rid}/status', json={'status': 'confirmed', 'note': 'checked against Grundbuch EZ 12'})
+        r = c.post(f'/api/v1/flags/{rid}/status', headers=hdr, json={'status': 'confirmed', 'note': 'checked against Grundbuch EZ 12'})
         assert r.status_code == 400 and r.get_json()['error'].startswith('not stored'), r.data
         assert c.get(f'/api/v1/flags/{rid}').get_json()['status'] == 'open'
-        r = c.post(f'/api/v1/flags/{rid}/status', json={'status': 'confirmed', 'note': 'mast, KG 63334'})
+        r = c.post(f'/api/v1/flags/{rid}/status', headers=hdr, json={'status': 'confirmed', 'note': 'mast, KG 63334'})
         assert r.status_code == 200 and r.get_json()['status_note'] == 'mast, KG 63334'
     finally:
-        api_tiers.token_valid = old
+        setattr(mod, name, old)
 
 
 def test_read_path_skips_rows_around_the_gate():
