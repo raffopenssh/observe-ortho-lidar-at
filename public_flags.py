@@ -1448,7 +1448,13 @@ def flags_dict():
 
 @flags_bp.route('/api/v1/flags/stats')
 def flags_stats():
-    d = stats(); d['meta'] = _meta()
+    hit = _heat_cache.get('stats')          # same life as the heat roll-ups: HEAT_MAX_AGE, cleared on every write
+    now = time.time()
+    if hit and now - hit[0] < HEAT_MAX_AGE:
+        d = hit[1]
+    else:
+        d = stats(); d['meta'] = _meta(generated_at=int(now))
+        _heat_cache['stats'] = (now, d)
     return _resp(d, max_age=HEAT_MAX_AGE)
 
 

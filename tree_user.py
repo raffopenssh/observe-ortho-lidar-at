@@ -1539,17 +1539,30 @@ def _hidden_notes(c, top: int) -> int:
 _hn_lock = threading.Lock()
 
 
+_stats_cache: dict = {}     # (db path, MAX(rev)) -> stats; tree_ver is append-only, so the key is exact
+
+
 def stats() -> dict:
     try:
         c = _conn()
+        key = (str(pf.DB_PATH), c.execute('SELECT COALESCE(MAX(rev), 0) FROM tree_ver').fetchone()[0])
+        if key in _stats_cache:
+            return dict(_stats_cache[key])
+        d = _stats(c)
+        _stats_cache.clear(); _stats_cache[key] = d
+        return dict(d)
+    except Exception as e:  # noqa: BLE001
+        return {'error': str(e)}
+
+
+def _stats(c) -> dict:
+    if True:
         r = c.execute('SELECT COUNT(*), COUNT(DISTINCT kg), COUNT(DISTINCT reporter), COALESCE(MAX(rev), 0), '
                       'COUNT(DISTINCT x * 4294967296 + y), SUM(op = 1), COUNT(DISTINCT sp), MAX(ts), '
                       "SUM((meta >> 12) & 15 BETWEEN 2 AND 14), SUM(note != '') FROM tree_ver").fetchone()
         return {'versions': r[0], 'kgs': r[1], 'reporters': r[2], 'rev': r[3], 'trees': r[4], 'add_versions': r[5] or 0,
                 'taxa': r[6], 'last': r[7], 'state_versions': r[8] or 0,
                 'note_versions': max(0, (r[9] or 0) - _hidden_notes(c, r[3]))}
-    except Exception as e:  # noqa: BLE001
-        return {'error': str(e)}
 
 
 # === SECTION: HTTP (mounted on the flags blueprint) ===
