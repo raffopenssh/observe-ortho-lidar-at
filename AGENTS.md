@@ -17,6 +17,7 @@ and setup: `README.md`. Security model: `SECURITY.md`.
 | Product generations / QC reprocess / run history (fresh generation retires read-time fixes, operator reprocess list, sweep-unit keep cells, `qc_reprocess:` line) | `docs/qc-lessons.md` → Run history, Generations | `qc_generation.py`, `ne_pos_fix.py`, `tests/test_qc_generation.py` |
 | tree QA in cell products (cell tree fields = the default `/trees/bbox` apex set) | `docs/ne-public-api.md` → 12e | `tree_qa.py`, `cells_api._load_chunk`, `cells_bins.patch_tree_cols`, `tests/test_tree_qa.py` |
 | public "this looks wrong" flags | `docs/public-flags.md` | `public_flags.py` |
+| public text gate (client-written text on the public tier: no object identifiers / land-record detail; write 400, read skip) | `docs/public-flags.md → Public text gate` | `public_text.py`, `tests/test_public_text.py` |
 | tree apex → cell: one rule (apex counted in the res-12 cell of its served position, read-time rebin) | `docs/tree-cell-assignment.md` | `ne_rebin.py`, `tests/test_tree_cell_rule.py` |
 | off-file apices → added trees (height-aware twin rule `tw1`, system-added trees in the `/trees/bbox` `added` block) | `docs/tree-cell-assignment.md → Off-file apices` | `rebin_added.py`, `tools/rebin_twin_model.py`, `tests/test_rebin_added.py` |
 | tree contributors / moderation by reporter hash; machine-added trees as ordinary rows | `docs/tree-user.md` | `tree_mod.py`, `tests/test_tree_mod.py` |

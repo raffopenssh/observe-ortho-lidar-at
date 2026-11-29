@@ -15,6 +15,28 @@ The operator-tier `/api/v1/flags*` + `/feedback` in `app.py`
 (`feedback_db.py`, rules in `quality_flags.py`) are object-ref keyed and
 internal; this module is the public surface.
 
+## Public text gate (`public_text.py`, test `python3 tests/test_public_text.py`)
+
+Public lists must not carry object-level land detail. **One** function (`public_text.hits`) decides, on
+every client-written field a tokenless GET can return: flag `note` / `observed` / `expected` / `source` /
+`epoch`, tree-version `note`, free-form species, `client_id`, reporter-key name, the operator's
+`status_note`, and public share names / UI state (`public_segmentation.share_text_hits`).
+
+* **Write**: `pf.gate()` at the top of `record()` (covers the tree path), `set_status()`, `issue_key()` →
+  400 `not stored — this list is public. …(found: <tokens>)`, per item in batches, nothing stored.
+* **Read** (belt and braces): `pf.PUB_SQL` (`NOT pt_hit(note, observed, expected) AND NOT pt_dict(source)`)
+  is in every public read + count of `report` (`tally`, `query`, `heat`, `stats`, `get_one`,
+  `ne_trees` flag reads); tree notes read as "none given" (`tree_user._PUB_NOTE`), `note_versions` minus an
+  incremental hit count; hitting labels / client ids blank (`_dict_pub`, `pt.clean`); a hitting
+  `status_note` is blanked, the row stays. No new table, index or response field; a substring screen runs
+  before the regex (≈ 1–2 µs per row scanned).
+* **Not gated** (never public): `data/feedback.sqlite` (private `/k` tier; the public tier reads only flag
+  *coordinates* from it), `rmod.note` / `rmod.grp` (operator labels, CLI only), the private share
+  namespace, machine writers `auto_sync` / `auto_kg` (our own jobs; the read filter still applies).
+* Allowed on purpose: "Katastralgemeinde", KG codes, coordinates, H3 ids, tree ids, ISO dates.
+  Known false positives: a KG **range** written `63330-63349`; "Baumkataster"; `GB` as a size unit; any
+  word containing `gnr`. Audit the store: `python3 public_text.py --scan`.
+
 ## Storage (`data/public_flags.sqlite`, WAL)
 
 One `report` row per `(skey, layer, claim, reporter)`; a repeat **folds**

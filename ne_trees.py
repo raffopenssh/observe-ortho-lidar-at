@@ -243,7 +243,7 @@ def flag_rev(kg: str) -> str:
         auto = pf._DICT.get(('source', 'auto-linear'))
         h = hashlib.sha1(); n = 0
         for row in c.execute('SELECT skey, cell, layer, claim, status, lon_e6, lat_e6, observed, expected, epoch FROM report '
-                             'WHERE kg=? AND cell IS NOT NULL AND (source IS NULL OR source != ?) ORDER BY id',
+                             f'WHERE kg=? AND cell IS NOT NULL AND (source IS NULL OR source != ?) AND {pf.PUB_SQL} ORDER BY id',
                              (str(kg), -1 if auto is None else auto)):
             h.update(repr(tuple(row)).encode()); n += 1
         tok = f'{n}.{h.hexdigest()[:12]}' if n else ''
@@ -289,7 +289,7 @@ def _flags(kg: str, kind: str) -> tuple:
             ok_id = pf._DICT.get(('claim', 'looks_right'))
             q = ('SELECT cell, layer, lon_e6, lat_e6, observed, skey, expected, epoch, status, claim FROM report WHERE kg=? AND cell IS NOT NULL '
                  'AND status IN (0,1) AND layer IN (%s) AND (claim IN (%s) OR (claim=? AND skey < ?)) AND (source IS NULL OR source != ?)'
-                 % (','.join('?' * len(lay)), ','.join('?' * len(clm))))
+                 % (','.join('?' * len(lay)), ','.join('?' * len(clm)))) + f' AND {pf.PUB_SQL}'
             ll = []; crows = []
             for cell, layer, lo, la, obs, skey, exp, ep, stt, clid in c.execute(
                     q, (kg, *lay, *clm, -1 if ok_id is None else ok_id, -(1 << 32), -1 if auto is None else auto)):

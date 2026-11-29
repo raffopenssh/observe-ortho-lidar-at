@@ -164,9 +164,44 @@ def scrub(obj):
     return obj
 
 
-def scrub_json_bytes(body: bytes) -> bytes:
+def share_text_hits(body: bytes) -> list:
+    """Write gate for the public share store: everything a client names or types (share name / id,
+    UI state incl. the pasted geometry text) — not ``result`` / ``overlays``, which our own analysis
+    produced and :func:`scrub` filters again on the way out."""
+    import public_text as pt
     try:
-        return json.dumps(scrub(json.loads(body)), separators=(',', ':'), ensure_ascii=False).encode()
+        d = json.loads(body)
+    except Exception:  # noqa: BLE001 — app.py answers the malformed body
+        return []
+    if not isinstance(d, dict):
+        return []
+    return pt.hits({k: v for k, v in d.items() if k not in ('result', 'overlays')})
+
+
+def _scrub_client_text(obj):
+    """Read path for stored shares: the list drops entries whose name / id still hits
+    ``public_text``; inside one share the matched tokens are masked."""
+    import public_text as pt
+    if isinstance(obj, list) and all(isinstance(x, dict) and 'id' in x for x in obj):
+        obj = [x for x in obj if not pt.hits(x.get('id'), x.get('name'))]
+
+    def walk(o):
+        if isinstance(o, dict):
+            return {k: walk(v) for k, v in o.items() if not (isinstance(k, str) and pt.hits(k))}
+        if isinstance(o, list):
+            return [walk(v) for v in o]
+        if isinstance(o, str) and pt._maybe(o):
+            return pt._RE.sub('…', o)
+        return o
+    return walk(obj)
+
+
+def scrub_json_bytes(body: bytes, client_text: bool = False) -> bytes:
+    try:
+        obj = scrub(json.loads(body))
+        if client_text:
+            obj = _scrub_client_text(obj)
+        return json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode()
     except Exception:  # noqa: BLE001
         # unparsable → never leak the raw body
         return b'{"error":"upstream returned a non-JSON body"}'
@@ -307,6 +342,13 @@ def relay():
     # "Connection reset by peer" → a spurious 502 that fails the UI's whole poll loop.
     headers['Connection'] = 'close'
     body = request.get_data() if request.method == 'POST' else None
+    is_share = request.path.startswith('/api/v1/share')
+    if is_share and body:
+        found = share_text_hits(body)           # public_text.py: share names / UI state are served tokenless
+        if found:
+            import public_text as pt
+            return Response(json.dumps({'error': pt.refusal(found)}, ensure_ascii=False), status=400,
+                            mimetype='application/json', headers={'Cache-Control': 'no-store'})
     gate = HEAVY_GATE if kind == 'heavy' else None
     t0 = time.time()
     try:
@@ -333,7 +375,7 @@ def relay():
         up.close()
         if up.headers.get('Content-Encoding') == 'gzip' and raw[:2] == b'\x1f\x8b':
             raw = gzip.decompress(raw)
-        data = scrub_json_bytes(raw)
+        data = scrub_json_bytes(raw, client_text=is_share)
         out_headers = [(k, v) for k, v in out_headers if k.lower() != 'content-length']
         log.info('segmentation relay %s %s → %d (%d KB, %.1fs)', request.method, request.path,
                  up.status_code, len(data) // 1024, time.time() - t0)

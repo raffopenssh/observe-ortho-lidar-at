@@ -30,6 +30,7 @@ from pathlib import Path
 
 from flask import Blueprint, Response, request
 
+import public_text as pt
 import service_guard as sg
 
 log = logging.getLogger('public_flags')
@@ -186,6 +187,8 @@ def _conn() -> sqlite3.Connection:
         c.row_factory = sqlite3.Row
         for s in _SCHEMA:
             c.execute(s)
+        pt.install(c)                                   # pt_hit(text, …) — public_text.py
+        c.create_function('pt_dict', 1, _dict_hit)      # pt_dict(dict id) — a stored label that hits
         _TLS.c, _TLS.path = c, str(DB_PATH)
         _load_dict(c)
     return c
@@ -219,6 +222,54 @@ def _dict_val(i) -> str | None:
         _load_dict(_conn())
         v = _DICT_REV.get(i)
     return v
+
+
+# === SECTION: public text gate (public_text.py) ===
+
+_DICT_HIT: dict = {}      # dict id -> 0 | 1
+#: every public read of `report` carries this: a row whose stored client text still hits is not served
+#: and not counted (belt and braces behind the write gate; the admin / CLI readers do not use it)
+PUB_SQL = 'NOT pt_hit(note, observed, expected) AND NOT pt_dict(source)'
+
+
+def _dict_hit(i) -> int:
+    if i is None:
+        return 0
+    h = _DICT_HIT.get(i)
+    if h is None:
+        v = _DICT_REV.get(i)
+        if v is None:
+            return 0            # not loaded in this worker yet: decided on the next call
+        h = _DICT_HIT[i] = 1 if pt.hits(v) else 0
+    return h
+
+
+_dict_top = [0]
+
+
+def _dict_sync(c) -> None:
+    """Labels added by another worker reach pt_dict before a public read (one indexed MAX)."""
+    top = c.execute('SELECT COALESCE(MAX(id), 0) FROM dict').fetchone()[0]
+    if top != _dict_top[0]:
+        _load_dict(c)
+        _dict_top[0] = top
+
+
+def _dict_pub(i) -> str | None:
+    """A client-written label (source / free-form taxon / key holder) for a public response: None when it hits."""
+    v = _dict_val(i)
+    return None if (v is not None and _dict_hit(i)) else v
+
+
+#: body keys that are never stored or returned (hashed / used as a credential only)
+_GATE_SKIP = frozenset(('reporter', 'reporter_key', 'account'))
+
+
+def gate(*values) -> None:
+    """Write path: 400 when any value hits the public text rule — nothing is stored."""
+    found = pt.hits(*values)
+    if found:
+        raise FlagError(400, pt.refusal(found))
 
 
 def _reporter_hash(reporter: str | None, client: str, org: str | None = None) -> bytes:
@@ -508,6 +559,7 @@ def _drop_added_flag(c, subj: dict, tree: dict, rep: bytes) -> dict:
 def record(body: dict, client: str, org: str | None = None) -> dict:
     if not isinstance(body, dict):
         raise FlagError(400, 'report must be a JSON object')
+    gate({k: v for k, v in body.items() if k not in _GATE_SKIP})      # public_text.py: before anything is stored
     cl = str(body.get('claim') or '').strip().lower()
     if cl in _STATE_CLAIMS or ('state' in body and cl in ('', 'tree', 'species')):
         # {"claim": "logged"} is short for {"claim": "state", "state": "logged"}; a bare "state" key needs no claim
@@ -701,8 +753,9 @@ def _tkey(subj: dict) -> int:
 def tally(skey: int) -> dict:
     """Per cell (id > 0: cell-keyed rows have skey = cell, apex-keyed "same tree" rows share the cell) or per KG subject."""
     c = _conn()
+    _dict_sync(c)
     rows = c.execute(f'SELECT claim, status, SUM(n) AS n, COUNT(*) AS reporters FROM report WHERE {"cell" if skey > 0 else "skey"}=? '
-                     'GROUP BY claim, status', (skey,)).fetchall()
+                     f'AND {PUB_SQL} GROUP BY claim, status', (skey,)).fetchall()
     claims: dict = {}
     n = rep = open_ = 0
     for r in rows:
@@ -717,12 +770,13 @@ def tally(skey: int) -> dict:
 def set_status(rid: int, status: str, note: str | None) -> dict | None:
     if status not in STATUS:
         raise FlagError(400, f'status must be one of {", ".join(STATUS)}')
+    gate(note)                                  # operator text is served on the public list too
     c = _conn()
     with _LOCK:
         r = c.execute('UPDATE report SET status=?, status_ts=?, status_note=? WHERE id=? RETURNING id',
                       (_STATUS_ID[status], int(time.time()), _clean_note(note), rid)).fetchone()
     _heat_cache.clear()
-    return get_one(rid) if r else None
+    return get_one(rid, public=False) if r else None
 
 
 # === SECTION: machine reports (bulk, no snapshot, no rate limit — callers are our own jobs) ===
@@ -845,14 +899,18 @@ def _row_public(r, notes: bool = True, epoch_now: dict | None = None) -> dict:
     if notes and r['note']:
         d['note'] = r['note']
     if r['source'] is not None:
-        d['source'] = _dict_val(r['source'])
-    if r['status'] and r['status_note']:
+        d['source'] = _dict_pub(r['source'])
+    if r['status'] and r['status_note'] and not pt.hits(r['status_note']):
         d['status_note'] = r['status_note']
+    if d.get('epoch') and pt.hits(d['epoch']):
+        d.pop('epoch'); d.pop('superseded', None)
     return d
 
 
-def get_one(rid: int) -> dict | None:
-    r = _conn().execute('SELECT * FROM report WHERE id=?', (rid,)).fetchone()
+def get_one(rid: int, public: bool = True) -> dict | None:
+    c = _conn()
+    _dict_sync(c)
+    r = c.execute('SELECT * FROM report WHERE id=?' + (f' AND {PUB_SQL}' if public else ''), (rid,)).fetchone()
     return _row_public(r, epoch_now={}) if r else None
 
 
@@ -933,6 +991,7 @@ def _where(a: dict) -> tuple[str, list]:
         w.append('status IN (' + ','.join('?' * len(sts)) + ')'); p += sts
     if a.get('since'):
         w.append('ts_last >= ?'); p.append(_parse_since(a['since']))
+    w.append(PUB_SQL)
     return ' AND '.join(w), p
 
 
@@ -948,7 +1007,7 @@ def _parse_since(s: str) -> int:
 
 
 def query(a: dict) -> dict:
-    _conn()
+    _dict_sync(_conn())
     where, p = _where(a)
     limit = max(1, min(int(a.get('limit', 500) or 500), MAX_ROWS_OUT))
     notes = (a.get('notes') or '1') not in ('0', 'false', 'no')
@@ -1013,7 +1072,8 @@ def heat(res: int, status: str, kg: str | None, layer: str | None) -> dict:
     """National overview: flagged cells rolled up to H3 res 6..10 → {cells, n, open}."""
     h3 = _h3()
     c = _conn()
-    w = ['cell IS NOT NULL']; p: list = []
+    _dict_sync(c)
+    w = ['cell IS NOT NULL', PUB_SQL]; p: list = []
     if status != 'all':
         w.append('status = 0')
     if kg:
@@ -1037,18 +1097,19 @@ def heat(res: int, status: str, kg: str | None, layer: str | None) -> dict:
 
 def stats() -> dict:
     c = _conn()
+    _dict_sync(c)
     now = int(time.time())
     tot = c.execute('SELECT COUNT(*) AS rows_, COALESCE(SUM(n),0) AS n, COUNT(DISTINCT skey) AS subjects, '
-                    'COUNT(DISTINCT kg) AS kgs, MIN(ts) AS first, MAX(ts_last) AS last FROM report').fetchone()
+                    'COUNT(DISTINCT kg) AS kgs, MIN(ts) AS first, MAX(ts_last) AS last FROM report WHERE ' + PUB_SQL).fetchone()
     by = {}
     for kind in ('layer', 'claim', 'source'):
         by[kind] = {_dict_val(r[0]) or 'null': r[1] for r in
-                    c.execute(f'SELECT {kind}, SUM(n) FROM report GROUP BY {kind} ORDER BY 2 DESC')}
-    by['status'] = {STATUS[r[0]]: r[1] for r in c.execute('SELECT status, COUNT(*) FROM report GROUP BY status')}
-    recent = {f'{h}h': c.execute('SELECT COUNT(*) FROM report WHERE ts_last >= ?', (now - h * 3600,)).fetchone()[0]
+                    c.execute(f'SELECT {kind}, SUM(n) FROM report WHERE {PUB_SQL} GROUP BY {kind} ORDER BY 2 DESC')}
+    by['status'] = {STATUS[r[0]]: r[1] for r in c.execute(f'SELECT status, COUNT(*) FROM report WHERE {PUB_SQL} GROUP BY status')}
+    recent = {f'{h}h': c.execute(f'SELECT COUNT(*) FROM report WHERE ts_last >= ? AND {PUB_SQL}', (now - h * 3600,)).fetchone()[0]
               for h in (24, 168)}
     top = [{'kg': r[0], 'open': r[1], 'n': r[2]} for r in
-           c.execute('SELECT kg, SUM(status = 0), SUM(n) FROM report WHERE kg IS NOT NULL GROUP BY kg '
+           c.execute(f'SELECT kg, SUM(status = 0), SUM(n) FROM report WHERE kg IS NOT NULL AND {PUB_SQL} GROUP BY kg '
                      'ORDER BY 2 DESC, 3 DESC LIMIT 20')]
     try:
         db_b = DB_PATH.stat().st_size
@@ -1173,6 +1234,7 @@ def issue_key(name, client: str) -> dict:
     name = re.sub(r'\s+', ' ', str(name or '')).strip()
     if not (2 <= len(name) <= 40) or not re.fullmatch(r'[\w .@/+-]+', name):
         raise FlagError(400, 'name: 2–40 characters (letters, digits, space, . @ / + -) — your app, organisation or handle')
+    gate(name)                                  # the holder name is served as "by" on tree histories
     if not _daily_ok('t:' + client, 1, TOKENS_PER_CLIENT_DAY):
         raise FlagError(429, f'{TOKENS_PER_CLIENT_DAY} keys per client per day')
     c = _conn()
@@ -1418,7 +1480,7 @@ def flags_heat():
 
 @flags_bp.route('/api/v1/flags/<int:rid>')
 def flags_one(rid: int):
-    d = get_one(rid)
+    d = get_one(rid)                 # public read: a row whose text still hits the gate answers 404
     if d is None:
         raise FlagError(404, 'no such report')
     d['tally'] = tally(_conn().execute('SELECT COALESCE(cell, skey) FROM report WHERE id=?', (rid,)).fetchone()[0])

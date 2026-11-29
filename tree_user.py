@@ -346,8 +346,13 @@ def _masks(c) -> dict:
         return {}
 
 
+#: read path of the public text gate (public_text.py): a stored note that still hits reads as "none given"
+_PUB_NOTE = "CASE WHEN note != '' AND pt_hit(note) THEN NULL ELSE note END AS note"
+
+
 def _load(c, kg: int) -> dict:
-    rows = c.execute('SELECT rev, x, y, op, sp, h_dm, uh_dm, dbh_mm, reporter, ref, e_dm, n_dm, cid, meta, sdate, note FROM tree_ver '
+    rows = c.execute('SELECT rev, x, y, op, sp, h_dm, uh_dm, dbh_mm, reporter, ref, e_dm, n_dm, cid, meta, sdate, '
+                     f'{_PUB_NOTE} FROM tree_ver '
                      'WHERE kg=? ORDER BY rev', (kg,)).fetchall()
     if not rows:
         return dict(_EMPTY, path=str(pf.DB_PATH))
@@ -516,7 +521,7 @@ def kgs_rev(kgs, human: bool = False) -> int:
 
 
 def _taxon(i) -> str | None:
-    return pf._dict_val(int(i)) if i else None
+    return pf._dict_pub(int(i)) if i else None
 
 
 # === SECTION: read side for /trees/bbox ===
@@ -661,7 +666,7 @@ def added(w, s, e, n, kgs, min_h: float = 0.0, max_h: float | None = None, which
             out['lon'].append(round(float(st['lon'][j]), 6)); out['lat'].append(round(float(st['lat'][j]), 6))
             out['h_m'].append(_num(st['h'][j])); out['dbh_cm'].append(_num(st['dbh'][j]))
             out['taxon'].append(_taxon(st['sp'][j])); out['n'].append(int(st['cnt'][j])); out['v'].append(int(st['v'][j]))
-            out['client_id'].append(st['cid'][j]); out['tree_id'].append(st['tid'][j] if which == 'idonly' else None)
+            out['client_id'].append(pf.pt.clean(st['cid'][j])); out['tree_id'].append(st['tid'][j] if which == 'idonly' else None)
             out['state'].append(_state_name(st['state'][j])); out['state_date'].append(date_str(st['sdate'][j]) if st['state'][j] else None)
             out['note'].append(st['note'][j])
     if not out['lon']:
@@ -759,7 +764,7 @@ def _cand_public(cs, n=5) -> list:
              'height_m': None if t['h'] is None else round(t['h'], 2), 'dist_m': round(t['d'], 1),
              'kind': t['kind']}
         if t.get('cid'):
-            d['client_id'] = t['cid']
+            d['client_id'] = pf.pt.clean(t['cid'])
         out.append(d)
     return out
 
@@ -1202,7 +1207,7 @@ def _public(st: dict, j: int) -> dict:
     if st['tid'][j] and not st['added'][j]:
         d['tree_id'] = st['tid'][j]
     if st['cid'][j] and not st['sys'][j]:
-        d['client_id'] = st['cid'][j]
+        d['client_id'] = pf.pt.clean(st['cid'][j])
     if st['state'][j]:
         d['state'] = _state_name(st['state'][j])
         if st['sdate'][j]:
@@ -1277,7 +1282,7 @@ def listing(bbox=None, kg=None, since: int = 0, limit: int = LIST_LIMIT, only: i
         cols['taxon'].append(_taxon(st['sp'][j])); cols['n'].append(int(st['cnt'][j])); cols['v'].append(int(st['v'][j]))
         cols['rev'].append(int(st['trev'][j])); cols['added'].append(int(st['added'][j]))
         cols['h_m'].append(_num(st['h'][j])); cols['dbh_cm'].append(_num(st['dbh'][j]))
-        cols['tree_id'].append(None if st['added'][j] else st['tid'][j]); cols['client_id'].append(st['cid'][j] if machine or not st['sys'][j] else None)
+        cols['tree_id'].append(None if st['added'][j] else st['tid'][j]); cols['client_id'].append(pf.pt.clean(st['cid'][j]) if machine or not st['sys'][j] else None)
         cols['state'].append(_state_name(st['state'][j])); cols['state_date'].append(date_str(st['sdate'][j]) if st['state'][j] else None)
         cols['note'].append(st['note'][j] if notes else None)
     out['count'] = len(rows)
@@ -1325,7 +1330,7 @@ def history(lon: float | None = None, lat: float | None = None, tree_id=None, cl
     if best is None:
         return None
     d, st, j, kg = best
-    rows = _conn().execute('SELECT rev, ts, op, sp, uh_dm, dbh_mm, source, epoch, ref, e_dm, n_dm, mts, meta, org, sdate, note, '
+    rows = _conn().execute(f'SELECT rev, ts, op, sp, uh_dm, dbh_mm, source, epoch, ref, e_dm, n_dm, mts, meta, org, sdate, {_PUB_NOTE}, '
                            'length(reporter) AS rl, reporter FROM tree_ver '
                            'WHERE kg=? AND x=? AND y=? ORDER BY rev', (kg, int(st['x'][j]), int(st['y'][j]))).fetchall()
     hidden = {r['ref'] for r in rows if r['op'] == OP_MODERATE}
@@ -1351,9 +1356,9 @@ def history(lon: float | None = None, lat: float | None = None, tree_id=None, cl
         if r['e_dm'] is not None and r['op'] in (OP_SPECIES, OP_RETRACT):
             v['tree_id'] = tree_id_str((r['e_dm'], r['n_dm']))
         if r['source'] is not None:
-            v['source'] = pf._dict_val(r['source'])
+            v['source'] = pf._dict_pub(r['source'])
         if r['org'] is not None:
-            v['by'] = pf._dict_val(r['org'])
+            v['by'] = pf._dict_pub(r['org'])
         if r['epoch'] is not None:
             v['epoch'] = pf._dict_val(r['epoch'])
         if r['op'] == OP_MODERATE:
@@ -1519,6 +1524,21 @@ def top(bbox=None, limit: int = 12) -> dict:
     return out
 
 
+_note_hidden = [0, 0]      # [rev scanned up to, notes that hit the public text gate] — tree_ver is append-only
+
+
+def _hidden_notes(c, top: int) -> int:
+    with _hn_lock:
+        if top > _note_hidden[0]:
+            _note_hidden[1] += c.execute("SELECT COALESCE(SUM(pt_hit(note)), 0) FROM tree_ver WHERE rev > ? AND rev <= ? "
+                                         "AND note != ''", (_note_hidden[0], top)).fetchone()[0]
+            _note_hidden[0] = top
+        return _note_hidden[1]
+
+
+_hn_lock = threading.Lock()
+
+
 def stats() -> dict:
     try:
         c = _conn()
@@ -1526,7 +1546,8 @@ def stats() -> dict:
                       'COUNT(DISTINCT x * 4294967296 + y), SUM(op = 1), COUNT(DISTINCT sp), MAX(ts), '
                       "SUM((meta >> 12) & 15 BETWEEN 2 AND 14), SUM(note != '') FROM tree_ver").fetchone()
         return {'versions': r[0], 'kgs': r[1], 'reporters': r[2], 'rev': r[3], 'trees': r[4], 'add_versions': r[5] or 0,
-                'taxa': r[6], 'last': r[7], 'state_versions': r[8] or 0, 'note_versions': r[9] or 0}
+                'taxa': r[6], 'last': r[7], 'state_versions': r[8] or 0,
+                'note_versions': max(0, (r[9] or 0) - _hidden_notes(c, r[3]))}
     except Exception as e:  # noqa: BLE001
         return {'error': str(e)}
 

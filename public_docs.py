@@ -353,6 +353,8 @@ what you expect, and send `looks_right` too: a confirmation is as useful as a co
      "source": "my-client/glyph",                   your client label ≤ 40 (stats are grouped by it)
      "reporter": "opaque-id",                       optional; hashed with a server salt, never stored or returned
      "epoch": "…"}}                                  optional: meta.epoch / X-Cells-Epoch you read (else ours)
+    Text you send is public: a report that names a single lot, a land-record number or who holds it is refused
+    (400, nothing stored; per item in a batch) — name places by KG code, coordinates or H3 cell.
     → {{id, folded, n, status, layer, claim, subject{{cell, kg, lon, lat}}, epoch, served, snapshot?, tally{{n,
        reporters, open, claims{{…}}}}, warnings?}}. Same subject + layer + claim + reporter folds into ONE row
     (n += 1) — repeat freely, you never create duplicates. Unknown fields are ignored and named in warnings.
@@ -1222,6 +1224,9 @@ specs are in the <a href="/api/v1/docs/llm.txt#cells">reference</a>.</p>
 mast, a structure height that cannot be, a tile artefact. Subjects are H3 res-12 cells (or a point → its cell) and
 KG codes only. Repeats fold into one row; when you omit <code>observed</code> we snapshot what we serve for that
 cell at that moment, so the flag can be judged after a rebuild. Send <code>looks_right</code> too.</p>
+<p id="privacy"><b>Privacy:</b> reports are public; we keep no name, IP or account with them (a salted hash only).
+Text that names a single lot, a land-record number or who holds it is refused (400, nothing stored) &mdash;
+name places by KG code, coordinates or H3 cell.</p>
 <pre>POST /api/v1/flags  {{"lon": 15.0857, "lat": 47.0665, "layer": "cells.cover", "claim": "wrong_type",
                      "expected": {{"group": "gruen"}}, "note": "mown meadow", "source": "my-map"}}
 GET  /api/v1/flags?bbox=&hellip;&amp;format=columns      # disputed cells in a viewport tile
