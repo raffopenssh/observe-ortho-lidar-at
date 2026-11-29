@@ -52,6 +52,10 @@ def test_rule():
     assert pt.hits({'gst': 1}) == ['gst'] and pt.hits({'a': ['x', {'b': 'EZ 5'}]}) == ['ez']      # keys + nested values
     assert pt.hits('63330-63349')            # documented false positive: a KG range written with a hyphen
     assert 'found: gst, 63334-12' in pt.refusal(pt.hits('Gst 63334-12'))
+    r = pt.refusal(pt.hits('KGs 63330-63349 look shifted'))      # KG range: refused, but says how to write it
+    assert 'found: 63330-63349' in r and '"63330 to 63349"' in r and '63330..63349' in r, r
+    assert not pt.hits('63330 to 63349', '63330..63349')
+    assert 'range' not in pt.refusal(pt.hits('Gst 63334-12')) and 'range' not in pt.refusal(pt.hits('63334-1234/5'))
     assert pt.hits('', None, 5) == []
 
 

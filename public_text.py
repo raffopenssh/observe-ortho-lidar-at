@@ -13,7 +13,8 @@ resolution text, public share names — goes through :func:`hits` twice:
 
 Allowed on purpose: "Katastralgemeinde", KG codes, coordinates, H3 ids, tree
 ids, ISO dates.  Known false positive: a KG *range* written "63330-63349"
-matches the id pattern — write "63330 to 63349" / "63330..63349".
+matches the id pattern — write "63330 to 63349" / "63330..63349"; the refusal names that rewrite
+(:func:`kg_ranges`).
 
 Test: ``python3 tests/test_public_text.py``.  Store audit: ``python3 public_text.py --scan``.
 """
@@ -76,8 +77,23 @@ def hits(*values) -> list:
     return out
 
 
+_KG_RANGE = re.compile(r'(\d{5})-(\d{5})').fullmatch
+
+RANGE_HINT = (' — "{a}-{b}" reads as an object identifier (KG-number). If you mean a range of KG codes, '
+              'write "{a} to {b}" or "{a}..{b}"')
+
+
+def kg_ranges(found) -> list:
+    """Hits shaped like two five-digit KG codes joined by a hyphen (``63330-63349``): most likely a
+    KG *range*, not an object id.  Still refused (the two cannot be told apart), but the refusal says so."""
+    return [m.groups() for m in map(_KG_RANGE, found) if m]
+
+
 def refusal(found) -> str:
-    return MESSAGE.format(words=', '.join(found))
+    msg = MESSAGE.format(words=', '.join(found))
+    for a, b in kg_ranges(found)[:2]:
+        msg += RANGE_HINT.format(a=a, b=b)
+    return msg
 
 
 def clean(v):

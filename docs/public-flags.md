@@ -34,7 +34,8 @@ every client-written field a tokenless GET can return: flag `note` / `observed` 
   *coordinates* from it), `rmod.note` / `rmod.grp` (operator labels, CLI only), the private share
   namespace, machine writers `auto_sync` / `auto_kg` (our own jobs; the read filter still applies).
 * Allowed on purpose: "Katastralgemeinde", KG codes, coordinates, H3 ids, tree ids, ISO dates.
-  Known false positives: a KG **range** written `63330-63349`; "Baumkataster"; `GB` as a size unit; any
+  Known false positives: a KG **range** written `63330-63349` (still refused, but the 400 body adds
+  *if you mean a range of KG codes, write "63330 to 63349"* — `public_text.kg_ranges`); "Baumkataster"; `GB` as a size unit; any
   word containing `gnr`. Audit the store: `python3 public_text.py --scan`.
 
 ## Storage (`data/public_flags.sqlite`, WAL)

@@ -355,6 +355,7 @@ what you expect, and send `looks_right` too: a confirmation is as useful as a co
      "epoch": "…"}}                                  optional: meta.epoch / X-Cells-Epoch you read (else ours)
     Text you send is public: a report that names a single lot, a land-record number or who holds it is refused
     (400, nothing stored; per item in a batch) — name places by KG code, coordinates or H3 cell.
+    A range of KG codes: write "63330 to 63349", not "63330-63349" (reads as an identifier; the 400 says so).
     → {{id, folded, n, status, layer, claim, subject{{cell, kg, lon, lat}}, epoch, served, snapshot?, tally{{n,
        reporters, open, claims{{…}}}}, warnings?}}. Same subject + layer + claim + reporter folds into ONE row
     (n += 1) — repeat freely, you never create duplicates. Unknown fields are ignored and named in warnings.
