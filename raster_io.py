@@ -485,6 +485,13 @@ def read_dtm_dsm(
     }
     if OUTLINE_CLIP_M is not None:
         clip_national(out)
+    try:        # source void: DSM == DTM on sloping ground (water is level and never counts) — dsm_void.py
+        import dsm_void as _dv
+        _n = _dv.block_stats(out["dtm"], out["dsm"])["void_px"]
+        if _n:
+            out["dsm_void_px"] = int(_n)
+    except Exception as e:  # noqa: BLE001 — a counter must never fail a read
+        log.debug("dsm_void count failed: %s", e)
     if RECORD_SOURCES:
         out["sources"] = sources_for_bounds(bounds, dataset, pad)
     return out

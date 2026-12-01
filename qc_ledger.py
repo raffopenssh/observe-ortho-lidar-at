@@ -74,6 +74,7 @@ FAULTS = {
     'label_mix':       ('label_mix', False, 'restored tile kept the label ids of the first run'),
     'layer_gap':       ('product_repair', False, 'cache-fillable layer missing (-partial)'),
     'linear_noise':    ('ne_linear', False, 'straight chains of noise apices'),
+    'dsm_void':        ('dsm_void', False, 'BEV DSM == DTM on sloping ground: no canopy, no trees (upstream; water excluded)'),
     'regenerated':     ('qc_generation', False, 'new product generation ingested: fixes of the old one retired, new quality documented'),
 }
 # classes whose products get the (costlier) document + log timing; the rest only manifest times
@@ -112,7 +113,7 @@ class Sources:
         'pos': DATA / 'ne_pos_fix.json', 'g25': DATA / 'grid25_patches' / 'index.json',
         'reg': DATA / 'grid25_registration.json', 'rebin': DATA / 'rebin_added.sqlite',
         'label_mix': AP / 'label_mix.json', 'repair': AP / 'product_repair.json',
-        'linear': DATA / 'linear_noise.sqlite', 'manifest': AP / 'zenodo_manifest.json',
+        'linear': DATA / 'linear_noise.sqlite', 'dsm_void': DATA / 'dsm_void.sqlite', 'manifest': AP / 'zenodo_manifest.json',
         'origin': AP / 'product_origin.json', 'store': DATA / 'kg_v2_store.db',
         'gen': DATA / 'qc_generations.sqlite', 'reprocess': AP / 'qc_reprocess.json',
     }
@@ -204,6 +205,13 @@ class Sources:
             r = [dict(x) for x in c.execute('SELECT kg, n_apex, n_flag, n_runs, ts FROM kg WHERE n_runs > 0')]
             c.close()
             return r
+        except Exception:  # noqa: BLE001
+            return []
+
+    def dsm_void(self) -> list:
+        try:
+            import dsm_void
+            return dsm_void.kg_rows(self.FILES['dsm_void']) if self.FILES['dsm_void'].exists() else []
         except Exception:  # noqa: BLE001
             return []
 
@@ -657,6 +665,16 @@ def collect(src: Sources) -> dict:
     for r in ln:
         add(str(r['kg']).zfill(5), -1, 'linear_noise', 'runs', 'handled', 'hidden',
             {'runs': r['n_runs'], 'apices_hidden': r['n_flag'], 'apices': r['n_apex']})
+    # 5 ── dsm_void (KG-keyed): the source has no surface model there — open until BEV heals it
+    #      (dsm_void rechecks monthly and enrols the products itself), then 'healed' = on the reprocess list
+    dv = src.dsm_void() if hasattr(src, 'dsm_void') else []
+    inputs['dsm_void'] = {'kgs': len({r['kg'] for r in dv})}
+    for r in dv:
+        kg = str(r['kg']).zfill(5)
+        if r['verdict'] == 'healed' and (kg, -1, 'dsm_void') in rows:
+            continue
+        add(kg, -1, 'dsm_void', r['verdict'], 'open', 'requeued' if r['verdict'] == 'healed' else 'none',
+            {k: r[k] for k in ('comps', 'ha', 'ha_candidate', 'rect_fill', 'first_seen') if r.get(k) is not None})
     return {'rows': rows, 'tiles': tiles, 'docs': docs, 'doc': doc, 'inputs': inputs}
 
 
@@ -875,7 +893,7 @@ def _ro(db_path=None):
 
 _SHORT = {'pos_shift': 'pos', 'pos_sweep_unit': 'pos_sweep', 'apex_frame_pair': 'apex_pair', 'apex_unserved': 'apex_added',
           'apex_invariant': 'apex_inv', 'grid25_stale': 'g25_stale', 'grid25_edge': 'g25_edge', 'grid25_shift': 'g25_shift',
-          'grid25_mixed': 'g25_mixed', 'label_mix': 'label_mix', 'layer_gap': 'layer_gap', 'linear_noise': 'linear',
+          'grid25_mixed': 'g25_mixed', 'label_mix': 'label_mix', 'layer_gap': 'layer_gap', 'linear_noise': 'linear', 'dsm_void': 'dsm_void',
           'regenerated': 'regen'}
 
 

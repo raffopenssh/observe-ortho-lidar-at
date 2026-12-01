@@ -20618,6 +20618,14 @@ def process_txt():
                            if qc_arg.isdigit() else _qc.key_lines(qc_arg))
         except Exception as _e:
             out.append(f'qc: unavailable ({_e})')
+        # dsm_void: BEV DSM == DTM on sloping ground (no canopy / trees in the
+        # product; upstream).  Two small read-only SQLite queries; monthly
+        # BEV recheck + auto-enrol on heal live in dsm_void.py --run.
+        try:
+            import dsm_void as _dv
+            out.append(_dv.status_line())
+        except Exception as _e:
+            out.append(f'dsm_void: unavailable ({_e})')
         # label_mix: products stitched with colliding label ids (restored
         # tile checkpoints, Oct 2026) — detected from the NE cells, auto-
         # requeued for a full rerun (label_mix.py); grep `?q=label_mix`.

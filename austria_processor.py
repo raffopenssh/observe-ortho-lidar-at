@@ -7749,6 +7749,11 @@ def process_one_kg(kg: dict, include_copernicus: bool = True, max_km: float = No
             _bsrc = _compact_sources(tdata.get("sources"))
             if _bsrc:
                 tile_avail["bev_source"] = _bsrc
+            if tdata.get("dsm_void_px"):
+                # BEV serves DSM == DTM on sloping ground here: no canopy can be measured (dsm_void.py)
+                tile_avail["dsm_void_px"] = int(tdata["dsm_void_px"])
+                log.warning("KG %s %s: BEV DSM equals DTM on %d px of sloping ground — no canopy / trees there (source void)",
+                            kg_code, tile_label, tile_avail["dsm_void_px"])
             if tdata.get("outline_clip_px"):
                 tile_avail["outline_clip_px"] = int(tdata["outline_clip_px"])
                 log.info("KG %s %s: national clip removed %d px of LiDAR beyond the outline (+%.0f m)",
