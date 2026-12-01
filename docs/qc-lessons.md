@@ -161,6 +161,19 @@ the measured tiles in the same KGs are shifted.
     sends tiles "kept" only by such a window (≥ 20 % keep apices, 33 tiles in 29 KGs) back
     to unmeasured for the terrain pass. Serving is unchanged by the reset (kept = unmeasured
     = not moved; keep cells never move).
+* **Undecided KGs with a sweep unit (2026-12-01)** — 14185 and 12328 stayed `unclear`: one
+  shifted product tile, three `shift` windows, one `zero` window made of a merged sweep unit's
+  true-frame apices (keep share 0.74 / 0.73). `sweep_keep` built keep sets only for
+  `shift` / `partial` KGs, so the window filter had nothing to filter with. It now covers
+  `unclear` / `mixed` KGs too (drops `tv` → re-measured), `verify_tiles_kg` re-checks windows
+  measured under another keep set (`kf` = keep crc) and reports in kept cells are not migrated
+  on the resulting verdict. Both are `shift (-5, +5)` with 99 / 124 keep cells.
+* **Stale rebin store (2026-12-01)** — the `apex_pair` rows stood at 189 for days because
+  only sweep-keep KGs were ever rescanned: 1 284 KGs carried a token of a neighbour file or
+  position tag that had since changed (mostly `retired` frames of regenerated products), so
+  `shifts` kept pairs that no longer exist. `rebin_added.refresh` (hourly, cells-bins phase K,
+  ≤ 300 s, resumable) rescans stale KGs, resolves and syncs; the `rebin:` line shows
+  `stale N scan units` while a backlog exists.
 * **Repair** (`tools/pos_tile_repair.sh`, batch unit `pos-tile-repair`, log
   `data/pos_tile_repair.log`): terrain pass (10 GB cap, one-off), ledger rebuild, then
   `qc_generation.py --enroll-fault pos_shift --verdict moved` — every product holding a

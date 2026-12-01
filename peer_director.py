@@ -11033,9 +11033,40 @@ class PeerDirector:
                 q = json.loads(rq.read_text() or '[]')
                 if isinstance(q, dict):
                     q = q.get('kgs') or q.get('queue') or []
-                if q:
+                if q and not self._retry_queue_all_in_flight(q):
                     return False
             return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _retry_queue_all_in_flight(self, queue) -> bool:
+        """True when every code of the retry queue is being processed by a
+        running peer right now (fresh pushed status).
+
+        Reprocess phase (2026-12-01): the queue holds only the few
+        director-paced requeues, each already running somewhere; with 0
+        pending KGs the cell scan falls back to ALL cells, so every idle
+        peer was started as a frontier on a dead plan, exited at once,
+        was restarted ~40 s later (90-230 starts/h) and after 6 starts
+        quarantined a batch of arbitrary cells.  A queue entry stays in
+        the queue until its fresh product lands, so "queue not empty" is
+        not "work for one more frontier".  Any entry not visibly running
+        (just posted, peer status stale) keeps the old behaviour.
+        """
+        try:
+            codes = {str(c.get('kg_code') or c.get('code') or '') if isinstance(c, dict)
+                     else str(c) for c in queue}
+            codes.discard('')
+            if not codes:
+                return True
+            cfg = getattr(self, 'cfg', None) or load_peers_config()
+            running = set()
+            for p in cfg.get('peers', []):
+                st = (get_pushed_status(p.get('id')) or {}).get('status') or {}
+                ck = st.get('current_kg')
+                if st.get('state') in ('running', 'processing') and isinstance(ck, dict) and ck.get('code'):
+                    running.add(str(ck['code']))
+            return codes <= running
         except Exception:  # noqa: BLE001
             return False
 

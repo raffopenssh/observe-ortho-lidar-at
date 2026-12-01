@@ -61,6 +61,7 @@ FRAME_STALE = 'p0'              # token of the stored (pre-fix) frame; anything 
 TILE_MARGIN = 100.0            # feather width of the product mosaic (austria_processor._feather_weight)
 CORE_M = 100.0                  # a tile is measured where its feather weight is 1 (no blend with a neighbour)
 PAIR_MIN = 20                   # same-height partners in a neighbour file that decide an unmeasured tile
+UNDECIDED = ('unclear', 'mixed')   # never moved; sweep_keep still collects their units' cells for the per-tile pass
 TILE_RULE = 2                   # entry field `tv`: measured per processing tile with this rule
 _ST = {'mtime': None, 'off': {}, 'n': 0, 'past': {}, 'part': {}, 'keep': {}, 'hist': {}}
 
@@ -444,7 +445,9 @@ def sweep_keep(only=None, max_units: int = 200, quiet: bool = True) -> dict:
     once), and keep (= never move) the cells whose merged NEO1 row is byte-identical to the unit's
     observed row, i.e. the cells the unit won in ``ne_ingest.merge_blocks``.  State: sorted u64 ids in
     ``data/ne_pos_keep/<kg>.npy`` + ``keep_units`` {unit: cells} / ``keep_n`` / ``keep_crc`` on the entry.  User reports that followed the
-    whole-KG move into such a cell are moved back.  Idempotent (seen units are skipped); run by hand
+    whole-KG move into such a cell are moved back.  ``unclear`` / ``mixed`` KGs get their keep set too
+    (nothing served changes; ``tv`` is dropped so the per-tile pass measures them again without the
+    unit's apices — ``verify_tiles_kg``).  Idempotent (seen units are skipped); run by hand
     after new sweep units land in a moved KG: ``python3 ne_pos_fix.py --sweep-keep [--only kg,…]``."""
     import kg_splitter
     import kg_v2_store as kvs
@@ -457,7 +460,11 @@ def sweep_keep(only=None, max_units: int = 200, quiet: bool = True) -> dict:
     out = {'kgs': 0, 'units': 0, 'cells': 0, 'no_h3b': 0, 'moved_back': 0}
     ent = None
     for kg, v in sorted((doc.get('kgs') or {}).items()):
-        if v.get('verdict') not in ('shift', 'partial') or not v.get('off') or (only and kg not in only):
+        # undecided KGs too: the unit's true-frame apices voted `zero` against the product's shifted
+        # tile and left it `unclear` for good (14185, 12328) — their keep set is what the per-tile pass
+        # needs to decide; nothing is served differently until it does (`_load` keeps moved KGs only)
+        und = v.get('verdict') in UNDECIDED
+        if not (und or (v.get('verdict') in ('shift', 'partial') and v.get('off'))) or (only and kg not in only):
             continue
         seen = v.get('keep_units') or {}
         todo = [u for u in sorted(kvs.codes_for_parent(kg)) if kg_splitter.is_sweep_code(u) and u not in seen]
@@ -517,14 +524,18 @@ def sweep_keep(only=None, max_units: int = 200, quiet: bool = True) -> dict:
 
         def put(d, kg=kg, units=units, allc=allc):
             e = d['kgs'].get(kg)
-            if not e or e.get('verdict') not in ('shift', 'partial'):
+            if not e or e.get('verdict') not in ('shift', 'partial') + UNDECIDED:
                 return False
+            if e.get('verdict') in UNDECIDED and allc.size:
+                e.pop('tv', None)           # back on the per-tile to-do list (tile_candidates), now without the unit's apices
             e['keep_units'] = dict(e.get('keep_units') or {}, **units)
             e['keep_n'] = int(allc.size)
             e['keep_crc'] = '%08x' % (zlib.crc32(allc.tobytes()) & 0xFFFFFFFF)
             return True
         _update(put)
-        if add and PATH.parent == DATA:
+        if und:
+            out['undecided'] = out.get('undecided', 0) + 1
+        if add and not und and PATH.parent == DATA:
             try:    # reports that followed the whole-KG move into a kept cell go back to the stored place
                 kp = (np.asarray(add, np.uint64), '', {})
                 o = v['off']
@@ -1127,6 +1138,9 @@ def verify_tiles_kg(kg, prev: dict | None = None, tries: int = 2, read: bool = T
     # over a shifted product tile).  Windows measured before this filter (`kf` unset) are reused
     # only when no keep apex lay inside.
     kp = _load()['keep'].get(str(kg).zfill(5))
+    if not kp and prev and prev.get('keep_n'):      # undecided KG: keep set collected by sweep_keep, not served yet
+        kp = (str(kg).zfill(5), str(prev.get('keep_crc') or ''), {})
+    kfv = kp[1] if kp and kp[1] else 1              # windows remember the keep set they were filtered with
     kx = ky = None
     if kp:
         ik = in_keep(kp, x, y)
@@ -1146,15 +1160,15 @@ def verify_tiles_kg(kg, prev: dict | None = None, tries: int = 2, read: bool = T
         v = _clean(w)
         if v is None or not w.get('c'):
             continue
-        if kx is not None and not w.get('kf') and _keep_share(w, x, y, h, kx, ky) >= KEEP_SHARE:
-            continue
+        if kx is not None and w.get('kf') != kfv and _keep_share(w, x, y, h, kx, ky) >= KEEP_SHARE:
+            continue                # also a window filtered with an OLDER keep set (units landed since)
         m = (np.abs(x - w['c'][0]) <= WINDOW_M / 2) & (np.abs(y - w['c'][1]) <= WINDOW_M / 2) & (h >= 3.0)
         if m.sum() < MIN_TREES:
             continue
         ts_, cn = np.unique(own[m & core], return_counts=True)
         if ts_.size and cn.max() >= 0.8 * m.sum() and ts_[int(np.argmax(cn))] >= 0:
             t = int(ts_[int(np.argmax(cn))])
-            wins.append(dict(w, t=t, reused=1, kf=1))
+            wins.append(dict(w, t=t, reused=1, kf=kfv))
             tv.setdefault(t, set()).add(v)
     for t in range(len(T)):
         if t in tv or not read:
@@ -1172,7 +1186,7 @@ def verify_tiles_kg(kg, prev: dict | None = None, tries: int = 2, read: bool = T
                 continue
             done.append(c)
             w = window_verdict(x[k], y[k], h[k], (c[0] + 0.5) * WINDOW_M, (c[1] + 0.5) * WINDOW_M)
-            w['t'] = t; w['kf'] = 1
+            w['t'] = t; w['kf'] = kfv
             wins.append(w)
             v = _clean(w)
             if v:
@@ -1348,7 +1362,11 @@ def verify_tiles(budget_mb_h: float = 150.0, max_kgs: int | None = None, only=No
             continue
         if r['verdict'] in ('shift', 'partial') and new is not False and not dry:
             try:
-                r['migrated'] = _migrate_stores(kg, r['off'], sel=_tiles_sel(new or r.get('tiles')))
+                sel = _tiles_sel(new or r.get('tiles'))
+                if sel is None and prev and prev.get('keep_n'):     # undecided → shift: reports in kept cells stay put
+                    kp_ = (kg, str(prev.get('keep_crc') or ''), {})
+                    sel = lambda x, y, kp_=kp_: ~in_keep(kp_, x, y)  # noqa: E731
+                r['migrated'] = _migrate_stores(kg, r['off'], sel=sel)
             except Exception as e:  # noqa: BLE001 — do not serve a KG whose reports could not follow
                 r = dict(r, verdict='error', error='migrate: ' + repr(e)[:160]); r.pop('off', None); r.pop('tiles', None)
         mb = (psutil.net_io_counters().bytes_recv - b0) / 1e6

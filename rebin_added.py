@@ -460,7 +460,23 @@ def scan(budget_s: float | None = None, kgs=None, verbose: bool = True, part: st
                             (int(kg), str(e)[:200], int(time.time())))
         if verbose and (done + err) % 100 == 0:
             print(f'  {done + err}/{len(todo)} KGs, {err} errors, {time.time() - t0:.0f}s', flush=True)
-    return {'todo': len(todo), 'scanned': done, 'errors': err, 'left': len(todo) - done - err, 'seconds': round(time.time() - t0, 1)}
+    left = len(todo) - done - err
+    if ks is None and part == 'all':                # full pass: what is still out of date, for the `rebin:` line
+        with con:
+            con.execute("INSERT OR REPLACE INTO meta VALUES ('stale', ?)", (json.dumps([left, int(time.time())]),))
+    return {'todo': len(todo), 'scanned': done, 'errors': err, 'left': left, 'seconds': round(time.time() - t0, 1)}
+
+
+def refresh(budget_s: float = 300, verbose: bool = False) -> dict:
+    """Hourly upkeep (cells-bins phase K): rescan what went stale — a neighbour file regenerated, a
+    position verdict changed or retired — within *budget_s*, then resolve + sync.  Until 2026-12-01
+    only sweep-keep KGs were ever rescanned, so `apex_pair` ledger rows of long-retired frames stayed
+    open for good (1 284 stale KGs, 189 rows)."""
+    r = scan(budget_s, verbose=verbose)
+    if r['scanned'] or not status().get('resolved'):
+        r['resolve'] = {k: v for k, v in resolve().items() if isinstance(v, (int, str))}
+        r['sync'] = sync(verbose=False)
+    return r
 
 
 # === SECTION: resolve (national, pure function of the candidate table) ===
@@ -797,6 +813,7 @@ def status() -> dict:
         s['files'] = s['kgs']
     s['complete'] = s['scanned'] >= s['files'] and not s['errors'] and s['lost_scanned'] >= s['files'] and not s['lost_errors']
     sh = json.loads(m.get('shifts') or '[]')
+    st = json.loads(m.get('stale') or '[0, 0]'); s['stale'] = int(st[0]); s['stale_ts'] = int(st[1])
     s['shift_pairs'] = len(sh); s['shifts'] = sorted(sh, key=lambda q: -q[4])[:20]
     s.update(resolved=m.get('resolved') == RULE, synced_ts=int(m.get('synced_ts') or 0),
              unsynced=con.execute("SELECT COUNT(*) FROM kgs WHERE token IS NOT NULL AND synced IS NULL").fetchone()[0])
@@ -818,6 +835,7 @@ def text_line() -> str:
             + f" · capped {s['capped']} · invariant ok {s['invariant_ok']}/{s['scanned']}"
             + (f" BAD {s['invariant_bad']}" if s['invariant_bad'] else '')
             + f" · {s['kgs_with_added']} KGs with added trees · synced {ts}"
+            + (f" · stale {s['stale']} scan units (hourly refresh)" if s.get('stale') else '')
             + ('' if s['resolved'] else ' · RESOLVE PENDING') + (f" · {s['unsynced']} KGs unsynced" if s['unsynced'] else ''))
 
 
@@ -827,9 +845,12 @@ if __name__ == '__main__':
     ap.add_argument('--scan', action='store_true'); ap.add_argument('--sync', action='store_true')
     ap.add_argument('--resolve', action='store_true'); ap.add_argument('--dry', action='store_true')
     ap.add_argument('--status', action='store_true'); ap.add_argument('--kg', action='append')
+    ap.add_argument('--refresh', action='store_true', help='rescan stale KGs (--budget-s, default 300), resolve, sync')
     ap.add_argument('--budget-s', type=float); ap.add_argument('--part', default='all', choices=('all', 'off', 'lost'))
     a = ap.parse_args()
     logging.basicConfig(level=logging.WARNING)
+    if a.refresh:
+        print(json.dumps(refresh(a.budget_s or 300, verbose=True), default=str))
     if a.scan:
         print(json.dumps(scan(a.budget_s, a.kg, part=a.part)))
     if a.resolve:

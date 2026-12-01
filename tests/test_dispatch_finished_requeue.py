@@ -71,9 +71,34 @@ def test_claim_dispatch_filters(tmp):
         reset()
 
 
+def test_queue_all_in_flight():
+    """Idle-frontier restart loop (2026-12-01): a retry queue whose every code is running on some peer
+    is no work for one more frontier."""
+    cls = next(v for v in vars(pd).values() if isinstance(v, type) and hasattr(v, '_retry_queue_all_in_flight'))
+    d = cls.__new__(cls)
+    d.cfg = {'peers': [{'id': 'a'}, {'id': 'b'}, {'id': 'c'}, {'id': 'd'}]}
+    st = {'a': {'status': {'state': 'running', 'current_kg': {'code': '55003-southwest'}}},
+          'b': {'status': {'state': 'running', 'current_kg': {'code': '55008-center'}}},
+          'c': {'status': {'state': 'complete', 'current_kg': None}},
+          'd': {'status': {'state': 'running', 'current_kg': 'repair-probe'}}}
+    old = pd.get_pushed_status
+    pd.get_pushed_status = lambda pid: st.get(pid)
+    try:
+        assert d._retry_queue_all_in_flight(['55003-southwest', '55008-center'])
+        assert d._retry_queue_all_in_flight([{'kg_code': '55008-center'}])
+        assert not d._retry_queue_all_in_flight(['55003-southwest', '90107-southeast'])     # posted, nobody runs it yet
+        st['b'] = None                                                                      # stale push: unknown ≠ running
+        assert not d._retry_queue_all_in_flight(['55008-center'])
+        st['a']['status']['state'] = 'stopped'
+        assert not d._retry_queue_all_in_flight(['55003-southwest'])
+    finally:
+        pd.get_pushed_status = old
+
+
 if __name__ == '__main__':
     import tempfile
     test_hold_and_release()
+    test_queue_all_in_flight()
     with tempfile.TemporaryDirectory() as t:
         test_claim_dispatch_filters(t)
     print('ALL OK')

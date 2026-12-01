@@ -1376,6 +1376,15 @@ def prewarm(limit: int | None = None, verbose: bool = True, budget_s: float | No
             rebin_added.resolve(); rebin_added.sync()      # a scan alone leaves RESOLVE PENDING
     except Exception as e:  # noqa: BLE001
         log.warning('cells_bins: sweep_keep: %s', e)
+    # … and whatever else went stale in the rebin store (a neighbour regenerated, a verdict changed
+    # or retired): bounded, resumable; else `apex_pair` rows of retired frames never close.
+    try:
+        import rebin_added
+        rr = rebin_added.refresh(300 if budget_s is None else min(300, 0.15 * budget_s))
+        if rr.get('scanned') or rr.get('left'):
+            log.warning('cells_bins: rebin refresh %s', {k: rr[k] for k in ('todo', 'scanned', 'errors', 'left', 'seconds')})
+    except Exception as e:  # noqa: BLE001
+        log.warning('cells_bins: rebin refresh: %s', e)
     m = manifest(); b = m['bins']
     n_todo0 = sum(1 for i, j, g in zip(b['i'], b['j'], b['gen']) if stored_gen(i, j) != g)
     # phase 0 (tree_qa): re-evaluate the default tree filter where its inputs changed and patch

@@ -4,7 +4,9 @@
     python3 tests/test_rebin_added.py
 
 The twin rule and the store round trip run everywhere (temp DBs); the live part needs the corpus."""
+import json
 import sys
+import time
 import tempfile
 from pathlib import Path
 
@@ -228,6 +230,35 @@ def test_shift_twins():
     rows = [dict(row(i, 20.0, _nb((-6, 6, 20.0, 0))), tb='cand') for i in range(40)]
     v = ['add'] * len(rows)
     assert len(ra._shift_twins(rows, v, dt)) == 1 and set(v) == {'dup_shift'}
+
+
+def test_refresh_rescans_stale():
+    """2026-12-01: nothing rescanned KGs whose neighbour / position verdict changed, so `apex_pair`
+    rows of retired frames stayed open.  The hourly refresh scans stale KGs within a budget,
+    records what is left, and resolves + syncs."""
+    _tmp_stores()
+    calls = []
+    old = (ra.stale_kgs, ra.stale_lost, ra.scan_kg, ra.scan_lost_kg, ra.resolve, ra.sync)
+    ra.stale_kgs = lambda con=None: ['00001', '00002']
+    ra.stale_lost = lambda con=None: ['00003']
+    ra.scan_kg = lambda kg, con=None: calls.append(('off', kg))
+    ra.scan_lost_kg = lambda kg, con=None: calls.append(('lost', kg))
+    ra.resolve = lambda con=None: calls.append('resolve') or {'candidates': 0}
+    ra.sync = lambda verbose=True, dry=False: calls.append('sync') or {}
+    try:
+        r = ra.refresh(60)
+        assert r['scanned'] == 5 and r['left'] == 0 and calls[-2:] == ['resolve', 'sync'], (r, calls)
+        assert calls[:2] == [('off', '00001'), ('off', '00002')] and ('lost', '00003') in calls
+        con = ra._conn(write=True)
+        assert json.loads(con.execute("SELECT v FROM meta WHERE k='stale'").fetchone()[0])[0] == 0
+        # budget exhausted: the rest is recorded, a targeted scan never overwrites it
+        ra.scan_kg = lambda kg, con=None: (calls.append(('off', kg)), time.sleep(0.05))
+        r = ra.scan(0.01, verbose=False)
+        assert r['scanned'] == 1 and r['left'] == 4, r
+        ra.scan(None, ['00009'], verbose=False)
+        assert json.loads(con.execute("SELECT v FROM meta WHERE k='stale'").fetchone()[0])[0] == 4
+    finally:
+        ra.stale_kgs, ra.stale_lost, ra.scan_kg, ra.scan_lost_kg, ra.resolve, ra.sync = old
 
 
 def test_live_invariant():
