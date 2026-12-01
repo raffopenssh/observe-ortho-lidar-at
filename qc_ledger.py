@@ -666,7 +666,7 @@ def collect(src: Sources) -> dict:
         add(str(r['kg']).zfill(5), -1, 'linear_noise', 'runs', 'handled', 'hidden',
             {'runs': r['n_runs'], 'apices_hidden': r['n_flag'], 'apices': r['n_apex']})
     # 5 ── dsm_void (KG-keyed): the source has no surface model there — open until BEV heals it
-    #      (dsm_void rechecks monthly and enrols the products itself), then 'healed' = on the reprocess list
+    #      (dsm_void rereads only on a new ALS generation and enrols the products itself), then 'healed' = on the reprocess list
     dv = src.dsm_void() if hasattr(src, 'dsm_void') else []
     inputs['dsm_void'] = {'kgs': len({r['kg'] for r in dv})}
     for r in dv:

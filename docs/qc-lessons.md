@@ -327,6 +327,46 @@ Off-file / lost-cell apices (`rebin_added`): mostly a consequence of class 1
 re-read this section's numbers from `--report` after the resolve. Guard: the
 class-1 guard; the cell rule `rb1` is read-time by design.
 
+### 9. `dsm_void` — BEV surface model identical to the terrain model
+
+* **Symptom**: tree-free, canopy-free holes with straight edges in forest
+  (first seen 2026-12-01: cell `8c1e140aa86ebff`, KG 67318 Wörschach);
+  `h_max = 0`, `cover = gruen`.
+* **Root cause**: upstream. Inside sharp patches the BEV ALS DSM equals the
+  DTM pixel for pixel, in all three ALS dates. Reprocessing returns the same
+  hole; only a new BEV file can repair it.
+* **Rule** (`dsm_void.block_stats`): a 32 m block is void ⇔ ≥ 98 % of its
+  valid pixels have DSM == DTM exactly **and** the DTM range in the block is
+  ≥ 1 m. The relief test is the **water exclusion** — a lake is DSM == DTM
+  too, but level; water-covered cells are also dropped at the scan. Open
+  ground (meadow, rock) has < 5 % exact zeros and never matches.
+* **Evidence** (national pass 2026-12-01, ALS 20240915): 65 595 candidate
+  res-10 cells → 1 938 components ≥ 9 ha → 2 165 probes, 0 errors:
+  **76 void + 9 mixed components in 83 KGs, ~6 075 ha without canopy**
+  (14 near-rectangular, fill ≥ 0.55); 1 853 components natural (real open
+  slopes). The mass sits in 9 mixed components (Vorarlberg / Tyrol 57xxx,
+  73xxx, 85xxx; the two largest are 5 451 and 4 224 ha candidate area).
+* **Detected by**: `dsm_void.py` — scan of the local corpus (changed `.h3b`
+  only) → group → 1–6 BEV windows of 96 m (~0.8 MB) per component; a probe
+  is stored per parent cell and never read twice. Runs hourly as
+  `ExecStartPost` of `ne-linear.service` (batch tier, `-` prefix: a failure
+  never touches the unit, the web tier or the NE server).
+* **Cost**: one-off national pass ≈ 1.7 GB from BEV (2 165 × ~0.8 MB), under an hour;
+  steady state = digest check of changed files, no network.
+* **No timer recheck**: a void probe is read again only when
+  `tile_index.DEFAULT_DATASET` differs from the dataset the probe was read
+  from (a new ALS generation). Nothing else can change the answer.
+* **Heal**: a reread with a real surface marks the cells `healed` and
+  `dsm_void` puts the products over them on the QC reprocess list itself
+  (`qc_generation.enroll`, ≤ 4 codes per run, `keep_products` + `fresh_run`,
+  director-paced). The only automatic enrolment in QC.
+* **Guard**: `raster_io.read_dtm_dsm` counts void pixels with the same rule →
+  `data_quality.tiles[].dsm_void_px` in every fresh product.
+* **Not done**: void cells still serve height 0, not null (would need a
+  cache-key tag and a re-POST to the NE server).
+* `dsm_void:` line, `python3 dsm_void.py --status|--list N|--kg CODE`,
+  `python3 tests/test_dsm_void.py`.
+
 ## Run history and v2.4 data quality (read this before touching a read-time fix)
 
 | when | what | effect on the data |
@@ -359,7 +399,8 @@ corrected **at read time**, each fix keyed to the generation it was measured on:
   alone (tiles, restored tiles, internal edge cliffs, `-partial` label, model);
   a **fresh** generation (no `upgraded_from`) additionally snapshots the
   ledger rows held against the old one and retires the three raster-bound
-  fixes above. QC **never enrols** anything; it documents.
+  fixes above. QC documents; the one automatic enrolment is a healed
+  `dsm_void` (class 9, ≤ 4 codes per run).
 * **Reprocess list** (`data/austria_processor/qc_reprocess.json`,
   `qc_reprocess:` line): operator only —
   `python3 qc_generation.py --enroll-fault grid25_stale --why '…'` /
