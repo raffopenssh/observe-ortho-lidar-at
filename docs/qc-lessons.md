@@ -378,6 +378,22 @@ corrected **at read time**, each fix keyed to the generation it was measured on:
   product of such a roll-out walks through.
 * Tests: `python3 tests/test_qc_generation.py`.
 
+**Follow-up 2026-12-01 (three ways a reprocess did not close by itself).**
+(1) *Fresh run comes out under other codes*: 6 unsplit parents were split by the fresh run and
+`32024-center` had left its parent's layout. Under `keep_products` the old product stays live, so
+the list said `requeue reverted … stuck` and `ne_ingest` merged the old block next to the fresh
+ones. The row now names it (`fresh run split it into N blocks … stale_blocks.py apply <code>`), is
+not requeued a second time, and closes as done once `stale_blocks` retired the old code — also for
+a block code (`_replaced_by_blocks`: own `_json` retired + a sibling newer than the enrolment).
+`stale_blocks apply` stays an operator step (it deletes deposits). (2) *Fresh product uploaded but
+never ingested*: 91109 lost LiDAR vs v1 on a tile that is inland by the outline (lake), so
+`border_loss_explained` could not waive it. `v2_ingest._bev_read_confirmed` accepts when a direct
+BEV read (≤ 8 losing tiles, once per upload) returns what the product holds. (3) *Double runs*: the
+director re-pushed a requeue the peer had just satisfied, before the prune dropped it (8 double
+generations in 4 days); `sync_queue_to_peer` now holds back a code whose `_json` is newer than its
+`_requeue` tombstone. Tests: `test_qc_generation.test_replaced_by_other_codes`,
+`test_run_guards.test_bev_read_waiver`.
+
 ## What the next run should do differently (short list)
 
 All items are in the code since 2026-11-22 (`tests/test_run_guards.py`).
