@@ -188,6 +188,30 @@ def test_generations():
     assert qg.on_ingest('00032', dict(old))['retired'] == {}
 
 
+def test_replaced_by_other_codes():
+    """A fresh run that comes out under other codes (2026-12-01: 6 parents split, 32024-center
+    left the layout): the old product stays live under keep_products → named, not 'reverted';
+    closed once stale_blocks retired it."""
+    import qc_generation as qg
+    e = {'enrolled_at': '2026-11-27T09:00:00+00:00', 'state': 'requeued'}
+    J = lambda t, st='cf': {'status': st, 'size': 1 if st != 'removed' else 0, 'uploaded_at': t}
+    new, old = '2026-11-28T10:00:00+00:00', '2026-10-20T00:00:00+00:00'
+    ent = {'00040_json': J(old), '00040-east_json': J(new), '00040-west_json': J(new), '00040-sw1_json': J(old)}
+    assert qg._replaced_by_blocks('00040', e, ent) == []                 # old parent still live
+    assert 'stale_blocks.py apply 00040' in qg._split_note('00040', e, ent)
+    ent['00040_json'] = J(old, 'removed')
+    assert [b for b, _ in qg._replaced_by_blocks('00040', e, ent)] == ['00040-east', '00040-west']
+    ent['00040-west_json'] = J(old)                                       # an old block survives
+    assert qg._replaced_by_blocks('00040', e, ent) == [] and qg._split_note('00040', e, ent) is None
+    # block of a changed layout: retired + at least one fresh sibling
+    ent = {'00041-center_json': J(old), '00041-north_json': J(new), '00041-south_json': J(old)}
+    assert qg._replaced_by_blocks('00041-center', e, ent) == [] and qg._split_note('00041-center', e, ent) is None
+    ent['00041-center_json'] = J(old, 'removed')
+    assert [b for b, _ in qg._replaced_by_blocks('00041-center', e, ent)] == ['00041-north']
+    ent['00041-north_json'] = J(old)
+    assert qg._replaced_by_blocks('00041-center', e, ent) == []
+
+
 if __name__ == '__main__':
-    test_keep(); test_regenerated(); test_retire_stores(); test_generations()
+    test_keep(); test_regenerated(); test_retire_stores(); test_generations(); test_replaced_by_other_codes()
     print('ALL OK')

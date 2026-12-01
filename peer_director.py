@@ -2933,6 +2933,29 @@ def sync_queue_to_peer(peer_url: str, exclude: set | None = None) -> dict:
     except Exception:
         tombstoned = set()
 
+    # A requeue the fresh run has already satisfied (primary manifest holds a
+    # ``_json`` newer than the ``_requeue`` tombstone) but the prune has not
+    # dropped yet must not be pushed again: with skip_processed=False the peer
+    # that just finished it runs it a second time (2026-12-01, 32024-southwest:
+    # done 07:47, re-pushed 07:48:55, second full run; 8 such double
+    # generations in 4 days of the qc reprocess list).
+    try:
+        _mf = json.loads((DATA_DIR / 'zenodo_manifest.json').read_text())
+        _mf = _mf.get('entries', _mf) or {}
+        _sat = set()
+        for c in queue:
+            _rq = (tdata if isinstance(tdata, dict) else {}).get(c + '_requeue')
+            _je = _mf.get(c + '_json')
+            if (c in tombstoned and _rq and isinstance(_je, dict) and int(_je.get('size') or 0) > 0
+                    and str(_je.get('status') or '') != 'removed'
+                    and str(_je.get('uploaded_at') or '')[:19] > str(_rq)[:19]):
+                _sat.add(c)
+        if _sat:
+            queue = [c for c in queue if c not in _sat]
+            log.info('Queue sync to %s: held back %s — fresh _json already newer than the requeue',
+                     peer_url, ','.join(sorted(_sat)))
+    except Exception:
+        pass
     tombstoned_in_queue = [c for c in queue if c in tombstoned]
     normal_queue = [c for c in queue if c not in tombstoned]
 

@@ -446,25 +446,50 @@ def _retry_queue() -> set:
         return set()
 
 
-def _replaced_by_blocks(code: str, e: dict, ent: dict) -> list:
-    """A requeued PARENT whose fresh run was split: its own ``_json`` is gone and every block
-    ``_json`` is newer than the enrolment → [(block, uploaded_at)], else [].  Without this the
-    parent never gets the fresh ``_json`` the tick waits for and ends up ``stuck`` (84114)."""
+def _fresh_blocks(code: str, e: dict, ent: dict) -> list | None:
+    """Live non-sweep ``_json`` of the other codes of the same parent → [(block, uploaded_at)] of
+    those newer than the enrolment; None when *code* is a parent and an OLD block survives."""
     import label_mix as lm
     import kg_splitter
-    if '-' in code or lm._live(ent.get(f'{code}_json')):
-        return []
-    pre = code + '-'; out = []
+    parent_code = '-' not in code
+    pre = code.split('-')[0] + '-'; out = []
     for k, j in ent.items():
         if not (k.startswith(pre) and k.endswith('_json')):
             continue
         b = k[:-5]
-        if kg_splitter.is_sweep_code(b) or not lm._live(j):
+        if b == code or kg_splitter.is_sweep_code(b) or not lm._live(j):
             continue
         if str(j.get('uploaded_at') or '') <= str(e.get('enrolled_at') or ''):
-            return []                       # an old block survives: not a full fresh generation
+            if parent_code:
+                return None                 # an old block survives: not a full fresh generation
+            continue
         out.append((b, str(j.get('uploaded_at'))))
     return sorted(out)
+
+
+def _replaced_by_blocks(code: str, e: dict, ent: dict) -> list:
+    """A requeued code whose fresh run came out under OTHER codes: its own ``_json`` is gone
+    (``stale_blocks`` retired it — it only does that when the current layout covers the parent)
+    and the blocks that replace it are newer than the enrolment → [(block, uploaded_at)], else [].
+    Parent: every block must be fresh (84114).  Block of a layout that has since changed
+    (32024-center): at least one fresh sibling.  Without this the code never gets the fresh
+    ``_json`` the tick waits for and ends up ``stuck``."""
+    import label_mix as lm
+    if lm._live(ent.get(f'{code}_json')):
+        return []
+    return _fresh_blocks(code, e, ent) or []
+
+
+def _split_note(code: str, e: dict, ent: dict) -> str | None:
+    """Parent whose fresh run was split while its old product is still live (keep_products):
+    a second requeue cannot run (the code left the layout) — say what closes it."""
+    if '-' in code:
+        return None
+    b = _fresh_blocks(code, e, ent)
+    if not b:
+        return None
+    return (f'fresh run split it into {len(b)} blocks ({", ".join(x[0] for x in b)}); old unsplit product still '
+            f'served next to them — retire it: python3 stale_blocks.py apply {code}')
 
 
 def _post_requeue(code: str) -> bool:
@@ -492,7 +517,7 @@ def sweep(requeue: bool = True) -> dict:
     with _LOCK:
         d = _load()
     codes = d['codes']
-    if not any(e.get('state') in ('enrolled', 'requeued') for e in codes.values()):
+    if not any(e.get('state') in ('enrolled', 'requeued', 'stuck') for e in codes.values()):
         return {'requeued': 0, 'outstanding': 0}
     ent = lm._manifest_entries()
     queue = _retry_queue()
@@ -519,9 +544,14 @@ def sweep(requeue: bool = True) -> dict:
                 e['uploaded_at'] = j.get('uploaded_at'); e['note'] = 'fresh products uploaded — waiting for the ingest'; changed = True
         elif code not in queue and age > LOST_AFTER_S:
             # left the queue long ago and no fresh `_json` → the requeue was reverted (GET prune) or the run died
-            e.update(state='enrolled' if int(e.get('attempts', 0)) < MAX_ATTEMPTS else 'stuck', note='requeue reverted (prune / peer-sync)')
+            sn = _split_note(code, e, ent)
+            if sn:
+                e.update(state='stuck', note=sn)
+                events.append((f'qc_reprocess: {code} {sn}', code, 'warning'))
+            else:
+                e.update(state='enrolled' if int(e.get('attempts', 0)) < MAX_ATTEMPTS else 'stuck', note='requeue reverted (prune / peer-sync)')
+                events.append((f"qc_reprocess: {code} requeue was reverted — {e['state']}", code, 'warning'))
             changed = True
-            events.append((f"qc_reprocess: {code} requeue was reverted — {e['state']}", code, 'warning'))
         elif age > STALL_AFTER_S and not e.get('stall_noted'):
             e['stall_noted'] = True; changed = True
             events.append((f'qc_reprocess: {code} requeued {age / 3600:.0f} h ago, no fresh products yet', code, 'warning'))

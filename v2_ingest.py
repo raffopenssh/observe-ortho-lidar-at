@@ -83,7 +83,7 @@ def _record_failure(code: str, reason: str, uploaded_at: str) -> None:
     f[code] = {"n": n, "reason": reason[:300], "uploaded_at": uploaded_at,
                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if same:  # keep the gone-candidate trail (sweep_gone) across retries
-        for k in ("gone", "gone_depo", "prev"):
+        for k in ("gone", "gone_depo", "prev", "bev_probe", "bev_read"):
             if k in cur:
                 f[code][k] = cur[k]
     elif cur.get("uploaded_at"):
@@ -208,6 +208,97 @@ def _bev_empty_confirmed(code: str, rep, doc: dict, v1_doc: dict | None) -> str 
     f = failed()
     if code in f:
         f[code]["bev_probe"] = {"uploaded_at": rec.get("uploaded_at"), "ok": ok, "evidence": ev}
+        store.meta_set("ingest_failed", json.dumps(f, separators=(",", ":")))
+    return ev if ok else None
+
+
+# Nov 2026, 91109 Gaissau (Rhine mouth / Lake Constance): a fresh reprocess run
+# read tile 9 with 0.92 M valid px where the v1 baseline had 2.11 M.  The tile
+# is inland by the outline (lake surface), so ``border_loss_explained`` cannot
+# waive it, it is not empty (``_bev_empty_confirmed``) and nothing re-uploads
+# it (``_deterministic_repeat``) — the fresh product sat uploaded but
+# un-ingested, the old one stayed served.  An independent BEV read from here
+# gives the same count as the product: the product holds everything BEV serves
+# today, the v1 figure is history.
+BEV_READ_MAX_TILES = 8           # more losing tiles than this = not a border / water case
+BEV_READ_TOL = 0.02              # v2 valid px ≥ (1 - tol) × BEV now
+
+
+def _bev_read_confirmed(code: str, rep, doc: dict, v1_doc: dict | None, *, read=None) -> str | None:
+    """Evidence string when every fatal error is a v1-comparison gate and every
+    tile that lost valid pixels vs v1 (same grid, no upstream failure) holds at
+    least ``1 - BEV_READ_TOL`` of what a direct BEV read returns right now
+    (clipped like the processor: outline + 100 m).  None otherwise.  One
+    windowed read per losing tile, remembered in the strike record → at most
+    once per upload.  *read* injects the reader for tests."""
+    errs = list(rep.get("errors") or [])
+    if not errs or not all(e.split(":", 1)[0].endswith(_DETERMINISTIC_WAIVABLE) for e in errs):
+        return None
+    if not {e.split(":", 1)[0] for e in errs} & {"lidar_tiles_ge_v1", "segmented_area_ge_v1"}:
+        return None
+    dq = doc.get("data_quality") or {}
+    try:
+        if int(dq.get("n_upstream_failed_tiles") or 0) > 0:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    t2 = {int(t.get("tile_index") or 0): t for t in (dq.get("tiles") or []) if isinstance(t, dict)}
+    t1 = {int(t.get("tile_index") or 0): t
+          for t in (((v1_doc or {}).get("data_quality") or {}).get("tiles") or []) if isinstance(t, dict)}
+    if not t2 or set(t1) != set(t2):
+        return None
+    losing = []
+    for i, t in sorted(t2.items()):
+        o = t1[i]
+        if (o.get("bbox_wgs") or None) != (t.get("bbox_wgs") or None) or not t.get("bbox_wgs"):
+            return None                    # different grid → not comparable
+        if int(t.get("valid_pixels") or 0) >= (1 - BEV_READ_TOL) * int(o.get("valid_pixels") or 0):
+            continue
+        if t.get("upstream_fail"):
+            return None
+        losing.append(t)
+    if not losing or len(losing) > BEV_READ_MAX_TILES:
+        return None
+    rec = failed().get(code) or {}
+    cached = rec.get("bev_read")
+    if isinstance(cached, dict) and cached.get("uploaded_at") == rec.get("uploaded_at"):
+        return cached.get("evidence") if cached.get("ok") else None
+    evidence = []
+    ok = True
+    try:
+        if read is None:
+            import numpy as np
+            import raster_io
+            import tile_index as ti
+            from pyproj import Transformer
+            from shapely.geometry import box
+            tr = Transformer.from_crs(4326, 3035, always_xy=True)
+
+            def read(bbox):
+                w, s, e, n = [float(x) for x in bbox]
+                x0, y0 = tr.transform(w, s)
+                x1, y1 = tr.transform(e, n)
+                try:
+                    d = raster_io.read_dtm_dsm(box(x0, y0, x1, y1), ti.DEFAULT_DATASET)
+                except ValueError as ex:      # 'No tiles cover bbox' → outside coverage
+                    if "No tiles cover" not in str(ex):
+                        raise
+                    return 0
+                raster_io.clip_national(d, 100.0)
+                return int(np.isfinite(d["ndsm"]).sum())
+        for t in losing:
+            now = int(read(t["bbox_wgs"]))
+            a = int(t.get("valid_pixels") or 0)
+            evidence.append(f"tile {t.get('tile_index')}: product {a} px, BEV now {now} px")
+            if a < (1 - BEV_READ_TOL) * now:
+                ok = False
+    except Exception as ex:  # noqa: BLE001  — BEV outage: don't decide, retry next tick
+        log.warning("v2_ingest: %s BEV re-read probe failed: %s", code, ex)
+        return None
+    ev = "; ".join(evidence)
+    f = failed()
+    if code in f:
+        f[code]["bev_read"] = {"uploaded_at": rec.get("uploaded_at"), "ok": ok, "evidence": ev}
         store.meta_set("ingest_failed", json.dumps(f, separators=(",", ":")))
     return ev if ok else None
 
@@ -607,6 +698,15 @@ def ingest_one(code: str, entries: dict, *, delete_v1: bool = True,
                 import app as _app
                 _app.director_event("warning", f"v2_ingest: {code} accepted — DTM tiles v1 had are now "
                                     f"clipped/empty on BEV ({_ev[:120]})", code)
+            except Exception:  # noqa: BLE001
+                pass
+        elif doc is not None and (_ev := _bev_read_confirmed(code, rep, doc, v1_doc)):
+            log.warning("v2_ingest: %s verify FAILED on v1-comparison gates only; the product holds "
+                        "what BEV serves now on every tile that lost pixels, accepting (%s)", code, _ev)
+            try:
+                import app as _app
+                _app.director_event("warning", f"v2_ingest: {code} accepted — LiDAR loss vs v1 "
+                                    f"reproduced by a direct BEV read ({_ev[:160]})", code)
             except Exception:  # noqa: BLE001
                 pass
         elif (list(rep.get("errors") or []) and

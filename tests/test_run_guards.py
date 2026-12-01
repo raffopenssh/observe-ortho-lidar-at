@@ -312,6 +312,34 @@ def test_border_loss_waiver():
     print('ok border_loss_waiver frac=%.2f' % bx[2])
 
 
+def test_bev_read_waiver():
+    """91109 (2026-11-30): an inland-by-outline tile lost px vs v1; accepted only when a direct
+    BEV read returns what the product holds."""
+    import copy
+    import v2_ingest as vi
+    T = lambda i, px, **kw: dict({'tile_index': i, 'bbox_wgs': [9.0 + i, 47.0, 9.1 + i, 47.1], 'valid_pixels': px}, **kw)
+    v1 = {'data_quality': {'tiles': [T(1, 2000000), T(2, 2100000)]}}
+    v2 = {'data_quality': {'tiles': [T(1, 2000000), T(2, 915000)]}}
+    rep = {'errors': ['segmented_area_ge_v1: v2=1 v1=2 m²']}
+    saved = vi.failed, vi.store
+    vi.failed = lambda: {}
+    try:
+        calls = []
+        rd = lambda px: (lambda bb: calls.append(bb) or px)
+        assert 'tile 2' in vi._bev_read_confirmed('00050', rep, v2, v1, read=rd(916000)) and len(calls) == 1
+        assert vi._bev_read_confirmed('00050', rep, v2, v1, read=rd(2100000)) is None, 'BEV has more: a real hole'
+        assert vi._bev_read_confirmed('00050', {'errors': ['segments_count: x']}, v2, v1, read=rd(916000)) is None
+        x = copy.deepcopy(v2); x['data_quality']['n_upstream_failed_tiles'] = 1
+        assert vi._bev_read_confirmed('00050', rep, x, v1, read=rd(916000)) is None, 'upstream failure'
+        x = copy.deepcopy(v2); x['data_quality']['tiles'][1]['bbox_wgs'] = [1, 2, 3, 4]
+        assert vi._bev_read_confirmed('00050', rep, x, v1, read=rd(916000)) is None, 'different grid'
+        assert vi._bev_read_confirmed('00050', rep, v1, v1, read=rd(916000)) is None, 'no losing tile'
+    finally:
+        vi.failed, vi.store = saved
+    print('ok bev_read_waiver')
+
+
 if __name__ == '__main__':
     test_border_loss_waiver()
+    test_bev_read_waiver()
     print('ALL OK')
