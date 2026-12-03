@@ -7047,6 +7047,12 @@ def api_manifest_push():
     if not key or not isinstance(entry, dict):
         return jsonify({'error': 'key and entry required'}), 400
     new_ts = entry.get('uploaded_at') or ''
+    # ``authoritative``: the primary's record replaces ours whatever the
+    # stamps say (``tools/manifest_align.py`` -- a checksum / status
+    # correction under an unchanged ``uploaded_at`` never wins the
+    # timestamp merge).  Honoured on peers only: on the director the
+    # callers are peers, and no peer may overrule the primary's manifest.
+    authoritative = bool(body.get('authoritative')) and not _is_director_local()
 
     # Cross-worker correctness: a tombstone written by the other gunicorn
     # worker (DELETE / requeue) lives on disk but not in this worker's
@@ -7055,14 +7061,14 @@ def api_manifest_push():
     _reload_tombstones_from_disk()
 
     # Tombstone gate: stale entries (older than tombstone) are rejected.
-    tomb_ts = _MANIFEST_TOMBSTONES.get(key) or ''
+    tomb_ts = '' if authoritative else (_MANIFEST_TOMBSTONES.get(key) or '')
     if tomb_ts and new_ts and new_ts <= tomb_ts:
         return jsonify({'rejected': 'stale_vs_tombstone',
                         'tombstone_ts': tomb_ts}), 409
     # Per-KG _requeue tombstones also apply.
     import re as _re
     m = _re.match(r'^(\d+(?:-[a-z][-a-z0-9]*)?)_', key)
-    if m:
+    if m and not authoritative:
         rq_ts = _MANIFEST_TOMBSTONES.get(m.group(1) + '_requeue') or ''
         if rq_ts and new_ts and new_ts <= rq_ts:
             return jsonify({'rejected': 'stale_vs_requeue',
@@ -7087,7 +7093,13 @@ def api_manifest_push():
                 local = md.get('entries', md)
             cur = local.get(key)
             cur_ts = (cur.get('uploaded_at') or '') if isinstance(cur, dict) else ''
-            if cur is not None and not _manifest_entry_newer(cur, entry):
+            if authoritative:
+                if cur == entry:
+                    return jsonify({'noop': 'identical', 'cur_ts': cur_ts, 'new_ts': new_ts})
+                log.info('manifest push: authoritative %s (was ts=%s checksum=%s status=%s)',
+                         key, cur_ts, (cur or {}).get('checksum') if isinstance(cur, dict) else None,
+                         (cur or {}).get('status') if isinstance(cur, dict) else None)
+            elif cur is not None and not _manifest_entry_newer(cur, entry):
                 return jsonify({'noop': 'not_newer', 'cur_ts': cur_ts, 'new_ts': new_ts})
             local[key] = entry
             import tempfile as _tf

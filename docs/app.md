@@ -97,6 +97,22 @@ the host that receives the call (a peer — the primary is metered), md5 +
 GeoPackage integrity, file deleted afterwards. POST `{key, entry?}`, GET
 `?key=`.
 
+### Aligning peer manifests (`tools/manifest_align.py`)
+
+The peer↔primary merge is "strictly newer `uploaded_at` wins"
+(`_manifest_entry_newer`), so a record corrected under an unchanged stamp
+(checksum fix after a `zenodo_verify`, a status the peer missed) and a key the
+primary tombstoned never reach a peer on their own — and the run-complete
+hold suspends the sync altogether. `python3 tools/manifest_align.py`
+(dry run; `--apply`, `--peer`) makes the primary the authority: differing
+material fields → `POST <peer>/api/v1/manifest/push {authoritative: true}`
+(skips the timestamp and tombstone gates; **honoured on peers only**, the
+director ignores the flag), primary-tombstoned keys → manifest `DELETE` on
+the peer, peer-only keys without a tombstone → reported only. Bookkeeping
+stamps (`meta_rev`, `prev_uploaded_at`, `stripped_at`) are host-local and
+left alone. One ~7 MB gzipped GET per peer. Test:
+`python3 tests/test_manifest_align.py`.
+
 ## Completed set vs. split-layout drift (`_get_completed_kgs`)
 
 `_get_completed_kgs()` is what `/api/v1/processing/peers` advertises as
