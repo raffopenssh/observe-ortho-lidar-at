@@ -2858,6 +2858,27 @@ def _requeue_interrupted_kg(code: str, *, reason: str = '') -> bool:
     return True
 
 
+def _store_newer_than(code: str, requeue_ts: str, grace_s: float = 3600.0) -> bool:
+    """True while the primary's v2 store holds a ``_json_v2`` of *code* uploaded
+    after *requeue_ts* and ingested less than *grace_s* ago.  The bound keeps a
+    run whose final ``_json`` upload failed for good from being held back
+    forever — after it the manifest rule alone decides."""
+    try:
+        import kg_v2_store as _kvs
+        from datetime import datetime as _dtm, timezone as _tz
+        meta = _kvs.get_meta(code) or {}
+        up = str(meta.get('uploaded_at') or '')[:19]
+        ing = str(meta.get('ingested_at') or '')
+        if not up or not ing or not up > str(requeue_ts)[:19]:
+            return False
+        t = _dtm.fromisoformat(ing.replace('Z', '+00:00'))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=_tz.utc)
+        return 0 <= (_dtm.now(_tz.utc) - t).total_seconds() < grace_s
+    except Exception:
+        return False
+
+
 def sync_queue_to_peer(peer_url: str, exclude: set | None = None) -> dict:
     """Push the local priority queue to a remote peer.
 
@@ -2949,6 +2970,13 @@ def sync_queue_to_peer(peer_url: str, exclude: set | None = None) -> dict:
             if (c in tombstoned and _rq and isinstance(_je, dict) and int(_je.get('size') or 0) > 0
                     and str(_je.get('status') or '') != 'removed'
                     and str(_je.get('uploaded_at') or '')[:19] > str(_rq)[:19]):
+                _sat.add(c)
+            elif c in tombstoned and _rq and _store_newer_than(c, _rq):
+                # The peer's ``_json`` record reaches this manifest one
+                # peer-sync later (<= 5 min); the ``_json_v2`` of the same run
+                # is already ingested.  Without this the guard above never
+                # fired: 56226-east / 57201-east were re-pushed inside that
+                # window (2026-12-01 18:26) and ran twice.
                 _sat.add(c)
         if _sat:
             queue = [c for c in queue if c not in _sat]

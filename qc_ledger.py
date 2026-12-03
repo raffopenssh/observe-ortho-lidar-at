@@ -644,7 +644,11 @@ def collect(src: Sources) -> dict:
     gens = src.generations()
     rp = src.reprocess()
     inputs['qc_generation'] = {'generations': len(gens), 'reprocess': dict(collections.Counter(e.get('state') for e in rp.values()))}
-    for g in gens:
+    _gen_seen = set()
+    for g in gens:                       # newest first: the row describes the generation that is served now
+        if g['code'] in _gen_seen:       # (an older one used to overwrite it — 81201-south showed its
+            continue                     #  11-23 upgrade instead of the fresh run 1.5 h later)
+        _gen_seen.add(g['code'])
         q = g.get('quality') or {}
         bad_now = bool(q.get('restored') or q.get('edges') or q.get('missing') or 'partial' in str(q.get('label') or ''))
         add(g['code'], -1, 'regenerated', 'fresh' if g.get('fresh') else 'upgraded', 'handled' if not bad_now else 'open',

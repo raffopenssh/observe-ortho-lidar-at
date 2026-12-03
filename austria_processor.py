@@ -11985,10 +11985,24 @@ def main():
                 if _n_sup:
                     log.info("Ignoring %d tombstone(s) superseded by the "
                              "drop journal", _n_sup)
-                for _tk in _tdata.keys():
-                    _m = _re_t.match(r'^(\d+(?:-[a-z][-a-z0-9]*)?)_', _tk)
-                    if _m:
-                        tombstoned_kgs.add(_m.group(1))
+                # A tombstone the code's own ``_json`` already postdates is
+                # satisfied (requeue_rule.py): the run it asked for is done,
+                # only the fleet-wide drop has not arrived yet.  Counting it
+                # re-ran 16 of 288 QC-reprocess products (Nov/Dec 2026).
+                try:
+                    import requeue_rule as _rr
+                    _open = _rr.open_codes(_tdata, lambda _c: manifest.get(_c + "_json"))
+                    _n_all = len({_rr.code_of(_k) for _k in _tdata} - {None})
+                    if _n_all > len(_open):
+                        log.info("Ignoring tombstones of %d code(s) whose _json is newer "
+                                 "(run already done)", _n_all - len(_open))
+                    tombstoned_kgs |= _open
+                except Exception as _e_rr:
+                    log.warning("requeue_rule failed (%s) -- every tombstone counts", _e_rr)
+                    for _tk in _tdata.keys():
+                        _m = _re_t.match(r'^(\d+(?:-[a-z][-a-z0-9]*)?)_', _tk)
+                        if _m:
+                            tombstoned_kgs.add(_m.group(1))
         except Exception as _e:
             log.warning("Could not read tombstones: %s", _e)
 

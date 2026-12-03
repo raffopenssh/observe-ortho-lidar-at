@@ -5419,6 +5419,7 @@ def _get_completed_kgs() -> set:
     data_dir = Path('data/austria_processor')
     completed = set()
     removed_json: set = set()
+    entries: dict = {}
     manifest_path = data_dir / 'zenodo_manifest.json'
     if manifest_path.exists():
         try:
@@ -5476,11 +5477,13 @@ def _get_completed_kgs() -> set:
         if _tombstone_path.exists():
             tdata = json.loads(_tombstone_path.read_text())
             if isinstance(tdata, dict):
-                import re as _re_c
-                for tk in tdata.keys():
-                    _m = _re_c.match(r'^(\d+(?:-[a-z][-a-z0-9]*)?)_', tk)
-                    if _m:
-                        completed.discard(_m.group(1))
+                # ... unless the code's own ``_json`` already postdates every
+                # tombstone it has (requeue_rule.py): the requested run is
+                # done.  Dropping it here made the peer that had just
+                # finished a requeue stop advertising it, and the next peer
+                # with the tombstone ran it again (84006-southeast-2).
+                import requeue_rule as _rr
+                completed -= _rr.open_codes(tdata, lambda _c: (entries or {}).get(_c + '_json'))
     except Exception:
         pass
     return completed
