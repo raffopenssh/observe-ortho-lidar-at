@@ -69,3 +69,4 @@ data/qc_ledger_archive.json
 data/qc_generations.sqlite*
 data/ne_pos_keep/
 data/backups/
+data/zenodo_verify/

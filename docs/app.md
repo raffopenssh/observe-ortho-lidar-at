@@ -68,6 +68,35 @@ Long loops inside a task must call `_check_aborted()`.
 | Quality flags + feedback | operator-tier `/api/v1/flags*`, `/feedback*` (`quality_flags.py`, `feedback_db.py`) |
 | parse-geometry | `/api/v1/parse-geometry` (`geo_parse.py`: GeoJSON, WKT, KML, GPX, GPKG, zipped SHP, coordinates) |
 
+## Manifest write lock (`zenodo_manifest.json`, 2026-12-03)
+
+Every writer of `zenodo_manifest.json` holds
+`zenodo_client.manifest_write_lock()` (flock on
+`data/austria_processor/zenodo_manifest.lock`) across its read → modify →
+replace: `Manifest.save`, the eight `app.py` sites (`_mf_lock()`: peer-sync
+merge, status rider, `/manifest/push`, `/manifest/reconcile`, manifest
+DELETE, queue POST, `_manifest_drop_keys`, `_repair_split_drift`), the
+director's lost-upload adopt and `product_repair` relabel.
+
+* `Manifest.save` **merges**: if the file changed since the instance loaded
+  or last saved, it re-reads it and applies only the keys this instance
+  `set` / `delete`d. A long-lived instance (the processor holds one for a
+  whole KG) no longer reverts other writers' records — the cause of the lost
+  `90105-north_full_gpkg` record on 2026-12-02. Unchanged file → plain save.
+* Re-entrant per thread; **fail-open**: after 120 s it logs
+  `manifest lock …: timeout — proceeding unlocked` and writes as before. The
+  kernel drops the flock when a holder dies.
+* Kill switch: `touch data/austria_processor/manifest_lock_off` (no lock, no
+  merge — the old whole-file save), no restart needed.
+* A new writer must read the file **inside** the lock. Never hold it across
+  network I/O.
+* Test: `python3 tests/test_manifest_lock.py`. Evidence: `?q=manifest+lock`.
+
+`/api/v1/admin/zenodo_verify` (`zenodo_verify.py`): download one product on
+the host that receives the call (a peer — the primary is metered), md5 +
+GeoPackage integrity, file deleted afterwards. POST `{key, entry?}`, GET
+`?key=`.
+
 ## Completed set vs. split-layout drift (`_get_completed_kgs`)
 
 `_get_completed_kgs()` is what `/api/v1/processing/peers` advertises as

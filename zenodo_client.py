@@ -21,6 +21,7 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import attributions as _attr
 import hashlib
@@ -174,6 +175,131 @@ class Entry:
         )
 
 
+# === SECTION: Manifest write lock (cross-process) ===
+#
+# ``zenodo_manifest.json`` has many writers on one host: the processor's
+# ``Manifest.save`` (one per uploaded file), both gunicorn workers' PUT /
+# DELETE / queue handlers, the peer-sync thread, the director's adopt and
+# repair passes.  Each did an unlocked read → modify → replace of the whole
+# file, so a writer holding an older copy silently reverted whatever landed
+# in between (2026-12-02: the fresh ``90105-north_full_gpkg`` record was
+# replaced by its June predecessor).  Every writer now holds this lock
+# across its read-modify-replace, and ``Manifest.save`` merges only the keys
+# it changed into the file as it is on disk.
+#
+# Fail-open by design: after ``timeout`` the caller proceeds unlocked (the
+# pre-lock behaviour) rather than stall an upload; the kernel drops a flock
+# when its holder dies, so a crashed writer never wedges the others.
+# Kill switch: a file ``manifest_lock_off`` next to the manifest turns both
+# the lock and the merge off (plain whole-file save, as before).
+
+_MLOCK_TLS = threading.local()
+MANIFEST_LOCK_TIMEOUT_S = 120.0
+
+
+def _manifest_lock_path(manifest_path) -> Path:
+    p = Path(manifest_path)
+    return p.with_name(p.stem + ".lock")
+
+
+def manifest_lock_disabled(manifest_path) -> bool:
+    try:
+        return (Path(manifest_path).parent / "manifest_lock_off").exists()
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def manifest_write_lock(manifest_path="data/austria_processor/zenodo_manifest.json",
+                        timeout: float = MANIFEST_LOCK_TIMEOUT_S):
+    """Exclusive cross-process lock for one manifest file.  Re-entrant per
+    thread.  Yields True when the lock is held, False when it was skipped
+    (kill switch) or timed out — the caller carries on either way."""
+    lp = _manifest_lock_path(manifest_path)
+    held = getattr(_MLOCK_TLS, "held", None)
+    if held is None:
+        held = _MLOCK_TLS.held = {}
+    key = str(lp)
+    if held.get(key):
+        held[key] += 1
+        try:
+            yield True
+        finally:
+            held[key] -= 1
+        return
+    if manifest_lock_disabled(manifest_path):
+        yield False
+        return
+    import fcntl
+    fh = None
+    got = False
+    try:
+        try:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(lp, "a+")
+        except OSError as exc:
+            log.warning("manifest lock %s: cannot open (%s) — proceeding unlocked", lp, exc)
+        if fh is not None:
+            t0 = time.time()
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    got = True
+                    break
+                except OSError:
+                    if time.time() - t0 >= timeout:
+                        log.warning("manifest lock %s: %.0fs timeout — proceeding unlocked",
+                                    lp, timeout)
+                        break
+                    time.sleep(0.05)
+            waited = time.time() - t0
+            if got and waited >= 5.0:
+                log.info("manifest lock %s: waited %.1fs", lp, waited)
+        if got:
+            held[key] = 1
+        try:
+            yield got
+        finally:
+            if got:
+                held.pop(key, None)
+    finally:
+        if fh is not None:
+            try:
+                if got:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            fh.close()
+
+
+def _stat_sig(path: Path):
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def write_manifest_entries(manifest_path, entries: Dict[str, Any]) -> None:
+    """Atomic replace of a manifest file with ``{"entries": entries}`` (raw
+    dicts).  The caller holds :func:`manifest_write_lock` and read the file
+    inside it."""
+    mp = Path(manifest_path)
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=mp.parent, suffix=".tmp", prefix=".manifest_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"entries": entries}, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, mp)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # === SECTION: Manifest (thread-safe, file-backed JSON registry) ===
 
 
@@ -194,6 +320,10 @@ class Manifest:
         self._path = Path(file_path)
         self._lock = threading.Lock()
         self._entries: Dict[str, Entry] = {}
+        #: keys changed since the last load/save: True = set, False = deleted.
+        self._dirty: Dict[str, bool] = {}
+        #: stat signature of the file our in-memory copy corresponds to.
+        self._sig = None
         self._load()
 
     # -- private helpers -----------------------------------------------------
@@ -204,6 +334,7 @@ class Manifest:
             log.debug("Manifest file %s does not exist — starting empty", self._path)
             return
         try:
+            self._sig = _stat_sig(self._path)
             with open(self._path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
             entries_raw = raw.get("entries", {})
@@ -227,36 +358,71 @@ class Manifest:
         """Insert or replace an entry."""
         with self._lock:
             self._entries[key] = copy.deepcopy(entry)
+            self._dirty[key] = True
 
     def delete(self, key: str) -> None:
         """Remove an entry (no-op if absent)."""
         with self._lock:
             self._entries.pop(key, None)
+            self._dirty[key] = False
+
+    def _read_disk_entries(self) -> Optional[Dict[str, Entry]]:
+        """Entries as they are on disk right now; None when the file is
+        missing or unreadable (the caller then saves its in-memory copy)."""
+        try:
+            with open(self._path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            src = raw.get("entries", {})
+            if not isinstance(src, dict):
+                return None
+            out: Dict[str, Entry] = {}
+            for k, v in src.items():
+                v.setdefault("key", k)
+                out[k] = Entry.from_dict(v)
+            return out
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, OSError, AttributeError, TypeError, ValueError) as exc:
+            log.warning("Manifest.save: cannot re-read %s (%s) — saving in-memory copy",
+                        self._path, exc)
+            return None
 
     def save(self) -> None:
-        """Persist to disk via atomic write (write .tmp then rename)."""
-        with self._lock:
-            data = {
-                "entries": {k: v.to_dict() for k, v in self._entries.items()},
-            }
-        # Write to a temp file in the same directory so rename is atomic on
-        # the same filesystem.
-        parent = self._path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=parent, suffix=".tmp", prefix=".manifest_")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.replace(tmp_path, self._path)
-            log.debug("Manifest saved to %s", self._path)
-        except BaseException:
-            # Clean up the temp file on any failure.
+        """Persist to disk via atomic write (write .tmp then rename).
+
+        Holds :func:`manifest_write_lock`.  When the file changed since this
+        instance loaded / last saved it, the file is re-read and only the
+        keys this instance set or deleted are applied on top — a long-lived
+        instance no longer reverts other writers' records.  The in-memory
+        copy becomes the merged result.
+        """
+        with manifest_write_lock(self._path):
+            disk = None
+            if not manifest_lock_disabled(self._path):
+                sig = _stat_sig(self._path)
+                if sig is not None and sig != self._sig:
+                    disk = self._read_disk_entries()
+            with self._lock:
+                pending = dict(self._dirty)
+                self._dirty.clear()
+                if disk is not None:
+                    for k, is_set in pending.items():
+                        if is_set and k in self._entries:
+                            disk[k] = self._entries[k]
+                        else:
+                            disk.pop(k, None)
+                    self._entries = disk
+                data = {k: v.to_dict() for k, v in self._entries.items()}
             try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+                write_manifest_entries(self._path, data)
+                self._sig = _stat_sig(self._path)
+                log.debug("Manifest saved to %s", self._path)
+            except BaseException:
+                # Keep the unsaved keys marked so the next save applies them.
+                with self._lock:
+                    for k, v in pending.items():
+                        self._dirty.setdefault(k, v)
+                raise
 
     def keys(self) -> List[str]:
         """Return sorted list of manifest keys."""

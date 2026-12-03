@@ -8273,15 +8273,18 @@ class PeerDirector:
                 if (not key.endswith('_full_gpkg') and isinstance(ej, dict)
                         and ej.get('status') == 'cf' and key != f'{code}_json'):
                     entry['status'] = 'cf'
-                # Re-read + atomic write (the peer-sync thread rewrites this file too).
-                raw = json.loads(mf_path.read_text())
-                ent2 = raw.get('entries', raw)
-                if _committed(ent2.get(key)):
-                    continue
-                ent2[key] = entry
-                tmp = mf_path.with_suffix('.tmp.adopt')
-                tmp.write_text(json.dumps({'entries': ent2}, indent=2, sort_keys=True))
-                tmp.replace(mf_path)
+                # Re-read + atomic write under the manifest lock (the peer-sync
+                # thread and the push handler rewrite this file too).
+                from zenodo_client import manifest_write_lock as _mwl
+                with _mwl(mf_path):
+                    raw = json.loads(mf_path.read_text())
+                    ent2 = raw.get('entries', raw)
+                    if _committed(ent2.get(key)):
+                        continue
+                    ent2[key] = entry
+                    tmp = mf_path.with_suffix('.tmp.adopt')
+                    tmp.write_text(json.dumps({'entries': ent2}, indent=2, sort_keys=True))
+                    tmp.replace(mf_path)
                 ent = ent2
                 adopted.append(f'{key}@{did}')
                 if key.endswith('_json'):

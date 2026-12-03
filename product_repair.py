@@ -707,10 +707,33 @@ def scan_corpus(apply: bool = False, json_dir: Path | None = None,
     if apply:
         save(d)
         if relabel_manifest and relabelled:
-            tmp = mf_path.with_suffix(".repair.tmp")
-            tmp.write_text(json.dumps({"entries": ent} if "entries" in raw or not raw else raw,
-                                      indent=2, sort_keys=True))
-            os.replace(tmp, mf_path)
+            # The scan above took a while: apply the relabels to the manifest
+            # as it is NOW, under the writers' lock, instead of writing back
+            # the copy read at the start (which would revert newer records).
+            from zenodo_client import manifest_write_lock as _mwl
+            with _mwl(mf_path):
+                try:
+                    raw2 = json.loads(mf_path.read_text())
+                    ent2 = raw2.get("entries", raw2) or {}
+                except Exception:
+                    raw2, ent2 = raw, ent
+                done = []
+                for key in relabelled:
+                    e_old, e_new = ent.get(key) or {}, ent2.get(key)
+                    if not isinstance(e_new, dict):
+                        continue
+                    if e_new is not e_old:
+                        # replaced since the scan → its label is no longer ours to set
+                        if e_new.get("uploaded_at") != e_old.get("uploaded_at"):
+                            continue
+                        e_new["version"] = e_old["version"]
+                    done.append(key)
+                relabelled = done
+                if relabelled:
+                    tmp = mf_path.with_suffix(".repair.tmp")
+                    tmp.write_text(json.dumps({"entries": ent2} if "entries" in raw2 or not raw2 else raw2,
+                                              indent=2, sort_keys=True))
+                    os.replace(tmp, mf_path)
     return {"scanned": n_scanned, "partial": len(found), "relabelled": relabelled,
             "codes": out}
 

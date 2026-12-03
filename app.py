@@ -1153,6 +1153,14 @@ def _drop_tombstone_keys(keys, record: bool = True) -> int:
     return removed
 
 
+def _mf_lock():
+    """Cross-process lock every writer of ``zenodo_manifest.json`` holds
+    across its read -> modify -> replace (``zenodo_client.manifest_write_lock``:
+    re-entrant per thread, fail-open after a bounded wait)."""
+    from zenodo_client import manifest_write_lock
+    return manifest_write_lock('data/austria_processor/zenodo_manifest.json')
+
+
 def _manifest_entry_newer(cur, entry) -> bool:
     """Timestamp-aware manifest merge rule shared by ``/manifest/push`` and
     the two peer-sync merges: *entry* replaces *cur* when strictly newer, OR
@@ -1289,46 +1297,47 @@ def _apply_product_status(incoming: dict) -> int:
     if not isinstance(incoming, dict) or not incoming:
         return 0
     mp = Path('data/austria_processor/zenodo_manifest.json')
-    try:
-        md = json.loads(mp.read_text()) if mp.exists() else {}
-    except Exception:
-        md = {}
-    ents = md.get('entries') if isinstance(md.get('entries'), dict) else None
-    if ents is None:
-        ents = {}
-        md = {'entries': ents}
-    n = 0
-    for k, v in incoming.items():
-        if not (isinstance(v, (list, tuple)) and len(v) >= 2):
-            continue
-        st, ts = str(v[0]), str(v[1])
-        if st not in _PRODUCT_STATUS_RIDER_STATES or not ts:
-            continue
-        cur = ents.get(k)
-        new = dict(cur) if isinstance(cur, dict) else {'key': k}
-        new['status'] = st
-        new['uploaded_at'] = ts
-        new['size'] = int(v[2]) if len(v) > 2 else 0
-        if st == 'removed':
-            new['size'] = 0
-            new.setdefault('removed_at', ts)
-        if _manifest_entry_newer(cur, new):
-            ents[k] = new
-            n += 1
-    if n:
-        import tempfile as _tf
-        mp.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = _tf.mkstemp(dir=mp.parent, suffix='.tmp', prefix='.manifest_')
+    with _mf_lock():
         try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump(md, f, indent=2, sort_keys=True)
-            os.replace(tmp, mp)
-        except BaseException:
+            md = json.loads(mp.read_text()) if mp.exists() else {}
+        except Exception:
+            md = {}
+        ents = md.get('entries') if isinstance(md.get('entries'), dict) else None
+        if ents is None:
+            ents = {}
+            md = {'entries': ents}
+        n = 0
+        for k, v in incoming.items():
+            if not (isinstance(v, (list, tuple)) and len(v) >= 2):
+                continue
+            st, ts = str(v[0]), str(v[1])
+            if st not in _PRODUCT_STATUS_RIDER_STATES or not ts:
+                continue
+            cur = ents.get(k)
+            new = dict(cur) if isinstance(cur, dict) else {'key': k}
+            new['status'] = st
+            new['uploaded_at'] = ts
+            new['size'] = int(v[2]) if len(v) > 2 else 0
+            if st == 'removed':
+                new['size'] = 0
+                new.setdefault('removed_at', ts)
+            if _manifest_entry_newer(cur, new):
+                ents[k] = new
+                n += 1
+        if n:
+            import tempfile as _tf
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=mp.parent, suffix='.tmp', prefix='.manifest_')
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(fd, 'w') as f:
+                    json.dump(md, f, indent=2, sort_keys=True)
+                os.replace(tmp, mp)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
     return n
 
 
@@ -1714,41 +1723,42 @@ def _sync_peer_data():
 
             # Merge into local manifest (atomic read-modify-write)
             if merged_manifest_entries:
-                try:
-                    local_manifest = {}
-                    if manifest_path.exists():
-                        md = json.loads(manifest_path.read_text())
-                        local_manifest = md.get('entries', md)
+                with _mf_lock():
+                    try:
+                        local_manifest = {}
+                        if manifest_path.exists():
+                            md = json.loads(manifest_path.read_text())
+                            local_manifest = md.get('entries', md)
 
-                    added = 0
-                    updated = 0
-                    for key, entry in merged_manifest_entries.items():
-                        cur = local_manifest.get(key)
-                        if cur is None:
-                            local_manifest[key] = entry
-                            added += 1
-                            continue
-                        # Overwrite when peer entry is strictly newer.
-                        if _manifest_entry_newer(cur, entry):
-                            local_manifest[key] = entry
-                            updated += 1
+                        added = 0
+                        updated = 0
+                        for key, entry in merged_manifest_entries.items():
+                            cur = local_manifest.get(key)
+                            if cur is None:
+                                local_manifest[key] = entry
+                                added += 1
+                                continue
+                            # Overwrite when peer entry is strictly newer.
+                            if _manifest_entry_newer(cur, entry):
+                                local_manifest[key] = entry
+                                updated += 1
 
-                    if added > 0 or updated > 0:
-                        # Atomic write: temp file then rename (same pattern as Manifest.save())
-                        import tempfile as _tf
-                        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-                        fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
-                        try:
-                            with os.fdopen(fd, 'w') as f:
-                                json.dump({'entries': local_manifest}, f, indent=2, sort_keys=True)
-                            os.replace(tmp, manifest_path)
-                        except BaseException:
-                            try: os.unlink(tmp)
-                            except OSError: pass
-                            raise
-                        log.info('Peer sync: merged %d new + %d refreshed manifest entries from peers', added, updated)
-                except Exception as e:
-                    log.warning('Peer sync: manifest merge failed: %s', e)
+                        if added > 0 or updated > 0:
+                            # Atomic write: temp file then rename (same pattern as Manifest.save())
+                            import tempfile as _tf
+                            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                            fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+                            try:
+                                with os.fdopen(fd, 'w') as f:
+                                    json.dump({'entries': local_manifest}, f, indent=2, sort_keys=True)
+                                os.replace(tmp, manifest_path)
+                            except BaseException:
+                                try: os.unlink(tmp)
+                                except OSError: pass
+                                raise
+                            log.info('Peer sync: merged %d new + %d refreshed manifest entries from peers', added, updated)
+                    except Exception as e:
+                        log.warning('Peer sync: manifest merge failed: %s', e)
 
             if new_count > 0:
                 log.info('Peer sync: %d new KG JSONs downloaded; the index watcher will pick them up incrementally', new_count)
@@ -5904,36 +5914,37 @@ def _manifest_drop_keys(keys, *, reason=''):
     removed. Shared by the split-drift repair and ``v2_ingest`` (dangling
     ``_json_v2`` whose Zenodo deposit is gone)."""
     manifest_path = Path('data/austria_processor/zenodo_manifest.json')
-    try:
-        mdata = json.loads(manifest_path.read_text())
-    except Exception:
-        return []
-    mentries = mdata.get('entries', mdata) or {}
-    dropped = [k for k in keys if k in mentries]
-    if not dropped:
-        return []
-    from datetime import datetime as _dt_r, timezone as _tz_r
-    ts = _dt_r.now(_tz_r.utc).isoformat()
-    for k in dropped:
-        mentries.pop(k, None)
-        _MANIFEST_TOMBSTONES[k] = ts
-    try:
-        import tempfile as _tf
-        fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp',
-                              prefix='.manifest_')
+    with _mf_lock():
         try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump({'entries': mentries}, f, indent=2, sort_keys=True)
-            os.replace(tmp, manifest_path)
-        except BaseException:
+            mdata = json.loads(manifest_path.read_text())
+        except Exception:
+            return []
+        mentries = mdata.get('entries', mdata) or {}
+        dropped = [k for k in keys if k in mentries]
+        if not dropped:
+            return []
+        from datetime import datetime as _dt_r, timezone as _tz_r
+        ts = _dt_r.now(_tz_r.utc).isoformat()
+        for k in dropped:
+            mentries.pop(k, None)
+            _MANIFEST_TOMBSTONES[k] = ts
+        try:
+            import tempfile as _tf
+            fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp',
+                                  prefix='.manifest_')
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        log.warning('manifest drop %s (%s): write failed: %s', dropped, reason, e)
-        return []
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'entries': mentries}, f, indent=2, sort_keys=True)
+                os.replace(tmp, manifest_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as e:
+            log.warning('manifest drop %s (%s): write failed: %s', dropped, reason, e)
+            return []
     try:
         _persist_tombstones_merged()
     except Exception:
@@ -5956,37 +5967,38 @@ def _repair_split_drift(code, plan, *, dry_run=False):
     if not plan:
         return []
     manifest_path = Path('data/austria_processor/zenodo_manifest.json')
-    try:
-        mdata = json.loads(manifest_path.read_text())
-    except Exception:
-        return []
-    mentries = mdata.get('entries', mdata) or {}
-    suffixes = ('_json', '_full_gpkg', '_light_gpkg', '_json_v2', '_light_gpkg_v2')
-    dropped = [b + s for b in plan for s in suffixes if (b + s) in mentries]
-    if not dropped or dry_run:
-        return dropped
-    from datetime import datetime as _dt_r, timezone as _tz_r
-    ts = _dt_r.now(_tz_r.utc).isoformat()
-    for k in dropped:
-        mentries.pop(k, None)
-        _MANIFEST_TOMBSTONES[k] = ts
-    try:
-        import tempfile as _tf
-        fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp',
-                              prefix='.manifest_')
+    with _mf_lock():
         try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump({'entries': mentries}, f, indent=2, sort_keys=True)
-            os.replace(tmp, manifest_path)
-        except BaseException:
+            mdata = json.loads(manifest_path.read_text())
+        except Exception:
+            return []
+        mentries = mdata.get('entries', mdata) or {}
+        suffixes = ('_json', '_full_gpkg', '_light_gpkg', '_json_v2', '_light_gpkg_v2')
+        dropped = [b + s for b in plan for s in suffixes if (b + s) in mentries]
+        if not dropped or dry_run:
+            return dropped
+        from datetime import datetime as _dt_r, timezone as _tz_r
+        ts = _dt_r.now(_tz_r.utc).isoformat()
+        for k in dropped:
+            mentries.pop(k, None)
+            _MANIFEST_TOMBSTONES[k] = ts
+        try:
+            import tempfile as _tf
+            fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp',
+                                  prefix='.manifest_')
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    except Exception as e:
-        log.warning('split-drift repair %s: manifest write failed: %s', code, e)
-        return []
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'entries': mentries}, f, indent=2, sort_keys=True)
+                os.replace(tmp, manifest_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as e:
+            log.warning('split-drift repair %s: manifest write failed: %s', code, e)
+            return []
     # Local JSONs must go too: _get_completed_kgs() also scans data/.../json,
     # so a leftover file would keep the block "completed" for the processor.
     for b in plan:
@@ -6432,180 +6444,181 @@ def processing_queue_add():
         import datetime as _dt
         ts = _dt.datetime.utcnow().isoformat()
         manifest_path = Path('data/austria_processor/zenodo_manifest.json')
-        mentries = None
-        mdata = None
-        if manifest_path.exists():
-            try:
-                mdata = json.loads(manifest_path.read_text())
-                mentries = mdata.get('entries', mdata)
-            except Exception:
-                mentries = None
-        changed = False
-        for c in new_codes:
-            # Mark as force-requeued whenever the KG is either fully
-            # completed OR has any partial manifest entries from a
-            # failed prior run (e.g. _full_gpkg / _light_gpkg uploaded
-            # but _json missing). Without this, partial entries linger
-            # in the Zenodo manifest and get re-merged via peer-sync.
-            # A re-queued parent code (e.g. '91119') expands into block
-            # codes ('91119-west', '91119-east', ...) at processing time;
-            # partial manifest entries can be keyed by either form.  Match
-            # both: ``c_<suffix>`` AND ``c-<dir>_<suffix>``.
-            partial_keys = []
-            from kg_splitter import is_sweep_code as _is_sweep_code
-            if mentries is not None:
-                suffixes = ('_full_gpkg', '_light_gpkg', '_json', '_light_gpkg_v2', '_json_v2')
-                for key in mentries:
-                    if not any(key.endswith(s) for s in suffixes):
-                        continue
-                    code = key
-                    # Strip suffix more reliably: split off the trailing
-                    # _full_gpkg / _light_gpkg / _json.
-                    for s in suffixes:
-                        if key.endswith(s):
-                            code = key[:-len(s)]
-                            break
-                    if code == c or (code.startswith(c + '-') and not _is_sweep_code(code)):
-                        # sliver-sweep add-ons (``c-swN``) are keyed on the
-                        # bbox_r2 strip, not on the parent's run — a parent
-                        # re-run never invalidates them (docs/sliver-sweep.md)
-                        partial_keys.append(key)
-            # --- Preserve COMPLETE sibling blocks (Aug 2026) ----------
-            # The match above sweeps in every product of every block of a
-            # split parent, including blocks that are fully and correctly
-            # done. Deleting their manifest entries + tombstoning them
-            # throws away finished work: re-queueing Soelden/80110 to
-            # recover 2 out-of-coverage blocks invalidated all 117
-            # products of its 38 finished blocks (~40 GB). The Zenodo
-            # deposits survive, but the local pointers are gone and the
-            # tombstones then BLOCK re-import from peers, so the loss
-            # looks permanent from the dashboard.
-            #
-            # A block is worth invalidating only if it is *incomplete* --
-            # i.e. missing its ``_json`` completion marker (GPKGs uploaded
-            # but json missing = the partial-run case this logic exists
-            # for). A block with a committed ``_json`` is done; leave it
-            # alone. The parent's own products (code == c) are always
-            # invalidated: re-running the parent supersedes them.
-            if partial_keys and mentries is not None:
-                def _code_of(k):
-                    for s in ('_full_gpkg', '_light_gpkg', '_json', '_light_gpkg_v2', '_json_v2'):
-                        if k.endswith(s):
-                            return k[:-len(s)]
-                    return k
-                _complete_blocks = {
-                    _code_of(k) for k in partial_keys
-                    if k.endswith('_json') and _code_of(k) != c
-                    and 'error' not in ((mentries.get(k) or {})
-                                        .get('status', '') or '')
-                }
-                if _complete_blocks:
-                    _kept = [k for k in partial_keys
-                             if _code_of(k) in _complete_blocks]
-                    partial_keys = [k for k in partial_keys
-                                    if _code_of(k) not in _complete_blocks]
-                    log.info(
-                        'requeue %s: preserving %d products of %d complete '
-                        'sibling block(s); invalidating %d',
-                        c, len(_kept), len(_complete_blocks),
-                        len(partial_keys))
-            if keep_products:
-                # v2_regen: keep every committed product referenced; only
-                # the verified-gone keys of THIS code are invalidated.
-                partial_keys = [k for k in partial_keys
-                                if k in gone_keys and (k.startswith(c + '_') or k.startswith(c + '-'))]
-            if keep_products and (c + '_fresh') in gone_keys and (c + '_fresh') not in _MANIFEST_TOMBSTONES:
-                # fresh-run marker (see docstring): idempotent, first sight only
-                _MANIFEST_TOMBSTONES[c + '_fresh'] = ts
-                tombstoned.append(c + '_fresh')
-            if c not in completed and not partial_keys:
-                continue
-            # Guard against the force-requeue self-perpetuation loop: if the
-            # KG already has a fresh ``_json`` upload AND an existing
-            # ``<c>_requeue`` tombstone that predates it, the KG genuinely
-            # re-completed since the last requeue. Re-stamping ``_requeue=now``
-            # here (e.g. when the director re-pushes the still-queued code with
-            # skip_processed=False) would resurrect the loop — the code never
-            # leaves the queue and reprocesses forever. Skip the re-stamp and
-            # let the satisfied-tombstone sweep drain it instead.
-            _existing_rq = _MANIFEST_TOMBSTONES.get(c + '_requeue')
-            if _existing_rq:
-                # IDEMPOTENT RE-PUSH GUARD. A ``_requeue`` tombstone already
-                # exists, so this code was force-requeued by an EARLIER call
-                # and its manifest products were already invalidated then. The
-                # director's queue-sync re-POSTs every still-queued tombstoned
-                # code with skip_processed=False on EVERY tick (~30 s), which
-                # lands right back here. We must treat that re-push as a no-op:
-                # NEVER re-stamp ``_requeue``/product tombstones and NEVER
-                # re-delete manifest entries on a re-push.
-                #
-                # The old guard only short-circuited when the KG was COMPLETE.
-                # For a genuinely-INCOMPLETE tombstoned KG (e.g. 40016 -- no
-                # parent _json; west-only blocks) it fell through and, every
-                # tick: (a) re-stamped ``40016_full_gpkg=now`` AND (b) deleted
-                # the fresh ``40016_full_gpkg`` manifest entry. That bumped the
-                # product tombstone past the Zenodo upload, so the next peer's
-                # manifest-aware reuse check saw ``tomb > entry`` and REBUILT
-                # the multi-GB full GPKG + re-uploaded it (the BW overage),
-                # instead of skipping straight to light+JSON. The KG never
-                # produced a parent _json (superseded mid-JSON by the next
-                # dispatch) -> never drained -> infinite loop (Jun 2026).
-                #
-                # Leaving the original (older) tombstones + the Zenodo products
-                # in place lets the manifest-aware reuse engage on the next
-                # peer (entry newer than the original requeue tombstone), so it
-                # skips the rebuild, completes light+JSON, and the KG drains.
-                # Drop tombstones ONLY on genuine re-completion: the newest
-                # covering ``_json`` must POSTDATE the requeue tombstone
-                # (``_requeue_recompleted``). The old timestamp-ignoring
-                # ``or _kg_structurally_complete(c, mentries)`` clause was
-                # the Aug 2026 requeue-revert hole: a peer-sync manifest
-                # re-merge (racing the force-requeue POST with stale
-                # in-memory tombstones on the other gunicorn worker)
-                # resurrected the just-deleted July ``_json`` entries
-                # within ~5 min, structural-complete saw "entry present"
-                # -> dropped the fresh tombstones -> GET prune evicted the
-                # 4 orphan* codes from the queue and the requeue silently
-                # reverted. Its two historical justifications are obsolete:
-                # split parents are handled by the coverage oracle (blocks
-                # count, with after_ts on the newest), and ``_requeue`` is
-                # no longer re-stamped on re-push (this very guard).
-                if mentries is not None and _requeue_recompleted(
-                        c, _existing_rq, mentries):
-                    # Genuinely re-completed since the requeue: drop this
-                    # KG's _requeue + product tombstones (memory AND disk)
-                    # so the satisfied-tombstone sweep / prune drops it
-                    # from the queue.
-                    import re as _re_rq
-                    _drop = [k for k in list(_MANIFEST_TOMBSTONES)
-                             if _re_rq.match(
-                                 r'^' + _re_rq.escape(c) + r'(-[a-z][-a-z0-9]*)?_',
-                                 k)]
-                    _drop_tombstone_keys(_drop)
-                # Incomplete OR complete: re-push is idempotent -> no re-stamp,
-                # no manifest deletion. The code stays in the queue (it is
-                # appended to ``codes`` after this loop regardless).
-                continue
-            _MANIFEST_TOMBSTONES[c + '_requeue'] = ts
-            tombstoned.append(c + '_requeue')
-            for key in partial_keys:
-                del mentries[key]
-                _MANIFEST_TOMBSTONES[key] = ts
-                tombstoned.append(key)
-                changed = True
-        if changed and mentries is not None:
-            try:
-                import tempfile as _tf
-                fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+        with _mf_lock():
+            mentries = None
+            mdata = None
+            if manifest_path.exists():
                 try:
-                    with os.fdopen(fd, 'w') as f:
-                        json.dump({'entries': mentries}, f, indent=2, sort_keys=True)
-                    os.replace(tmp, manifest_path)
-                except BaseException:
-                    try: os.unlink(tmp)
-                    except OSError: pass
-            except Exception:
-                pass
+                    mdata = json.loads(manifest_path.read_text())
+                    mentries = mdata.get('entries', mdata)
+                except Exception:
+                    mentries = None
+            changed = False
+            for c in new_codes:
+                # Mark as force-requeued whenever the KG is either fully
+                # completed OR has any partial manifest entries from a
+                # failed prior run (e.g. _full_gpkg / _light_gpkg uploaded
+                # but _json missing). Without this, partial entries linger
+                # in the Zenodo manifest and get re-merged via peer-sync.
+                # A re-queued parent code (e.g. '91119') expands into block
+                # codes ('91119-west', '91119-east', ...) at processing time;
+                # partial manifest entries can be keyed by either form.  Match
+                # both: ``c_<suffix>`` AND ``c-<dir>_<suffix>``.
+                partial_keys = []
+                from kg_splitter import is_sweep_code as _is_sweep_code
+                if mentries is not None:
+                    suffixes = ('_full_gpkg', '_light_gpkg', '_json', '_light_gpkg_v2', '_json_v2')
+                    for key in mentries:
+                        if not any(key.endswith(s) for s in suffixes):
+                            continue
+                        code = key
+                        # Strip suffix more reliably: split off the trailing
+                        # _full_gpkg / _light_gpkg / _json.
+                        for s in suffixes:
+                            if key.endswith(s):
+                                code = key[:-len(s)]
+                                break
+                        if code == c or (code.startswith(c + '-') and not _is_sweep_code(code)):
+                            # sliver-sweep add-ons (``c-swN``) are keyed on the
+                            # bbox_r2 strip, not on the parent's run — a parent
+                            # re-run never invalidates them (docs/sliver-sweep.md)
+                            partial_keys.append(key)
+                # --- Preserve COMPLETE sibling blocks (Aug 2026) ----------
+                # The match above sweeps in every product of every block of a
+                # split parent, including blocks that are fully and correctly
+                # done. Deleting their manifest entries + tombstoning them
+                # throws away finished work: re-queueing Soelden/80110 to
+                # recover 2 out-of-coverage blocks invalidated all 117
+                # products of its 38 finished blocks (~40 GB). The Zenodo
+                # deposits survive, but the local pointers are gone and the
+                # tombstones then BLOCK re-import from peers, so the loss
+                # looks permanent from the dashboard.
+                #
+                # A block is worth invalidating only if it is *incomplete* --
+                # i.e. missing its ``_json`` completion marker (GPKGs uploaded
+                # but json missing = the partial-run case this logic exists
+                # for). A block with a committed ``_json`` is done; leave it
+                # alone. The parent's own products (code == c) are always
+                # invalidated: re-running the parent supersedes them.
+                if partial_keys and mentries is not None:
+                    def _code_of(k):
+                        for s in ('_full_gpkg', '_light_gpkg', '_json', '_light_gpkg_v2', '_json_v2'):
+                            if k.endswith(s):
+                                return k[:-len(s)]
+                        return k
+                    _complete_blocks = {
+                        _code_of(k) for k in partial_keys
+                        if k.endswith('_json') and _code_of(k) != c
+                        and 'error' not in ((mentries.get(k) or {})
+                                            .get('status', '') or '')
+                    }
+                    if _complete_blocks:
+                        _kept = [k for k in partial_keys
+                                 if _code_of(k) in _complete_blocks]
+                        partial_keys = [k for k in partial_keys
+                                        if _code_of(k) not in _complete_blocks]
+                        log.info(
+                            'requeue %s: preserving %d products of %d complete '
+                            'sibling block(s); invalidating %d',
+                            c, len(_kept), len(_complete_blocks),
+                            len(partial_keys))
+                if keep_products:
+                    # v2_regen: keep every committed product referenced; only
+                    # the verified-gone keys of THIS code are invalidated.
+                    partial_keys = [k for k in partial_keys
+                                    if k in gone_keys and (k.startswith(c + '_') or k.startswith(c + '-'))]
+                if keep_products and (c + '_fresh') in gone_keys and (c + '_fresh') not in _MANIFEST_TOMBSTONES:
+                    # fresh-run marker (see docstring): idempotent, first sight only
+                    _MANIFEST_TOMBSTONES[c + '_fresh'] = ts
+                    tombstoned.append(c + '_fresh')
+                if c not in completed and not partial_keys:
+                    continue
+                # Guard against the force-requeue self-perpetuation loop: if the
+                # KG already has a fresh ``_json`` upload AND an existing
+                # ``<c>_requeue`` tombstone that predates it, the KG genuinely
+                # re-completed since the last requeue. Re-stamping ``_requeue=now``
+                # here (e.g. when the director re-pushes the still-queued code with
+                # skip_processed=False) would resurrect the loop — the code never
+                # leaves the queue and reprocesses forever. Skip the re-stamp and
+                # let the satisfied-tombstone sweep drain it instead.
+                _existing_rq = _MANIFEST_TOMBSTONES.get(c + '_requeue')
+                if _existing_rq:
+                    # IDEMPOTENT RE-PUSH GUARD. A ``_requeue`` tombstone already
+                    # exists, so this code was force-requeued by an EARLIER call
+                    # and its manifest products were already invalidated then. The
+                    # director's queue-sync re-POSTs every still-queued tombstoned
+                    # code with skip_processed=False on EVERY tick (~30 s), which
+                    # lands right back here. We must treat that re-push as a no-op:
+                    # NEVER re-stamp ``_requeue``/product tombstones and NEVER
+                    # re-delete manifest entries on a re-push.
+                    #
+                    # The old guard only short-circuited when the KG was COMPLETE.
+                    # For a genuinely-INCOMPLETE tombstoned KG (e.g. 40016 -- no
+                    # parent _json; west-only blocks) it fell through and, every
+                    # tick: (a) re-stamped ``40016_full_gpkg=now`` AND (b) deleted
+                    # the fresh ``40016_full_gpkg`` manifest entry. That bumped the
+                    # product tombstone past the Zenodo upload, so the next peer's
+                    # manifest-aware reuse check saw ``tomb > entry`` and REBUILT
+                    # the multi-GB full GPKG + re-uploaded it (the BW overage),
+                    # instead of skipping straight to light+JSON. The KG never
+                    # produced a parent _json (superseded mid-JSON by the next
+                    # dispatch) -> never drained -> infinite loop (Jun 2026).
+                    #
+                    # Leaving the original (older) tombstones + the Zenodo products
+                    # in place lets the manifest-aware reuse engage on the next
+                    # peer (entry newer than the original requeue tombstone), so it
+                    # skips the rebuild, completes light+JSON, and the KG drains.
+                    # Drop tombstones ONLY on genuine re-completion: the newest
+                    # covering ``_json`` must POSTDATE the requeue tombstone
+                    # (``_requeue_recompleted``). The old timestamp-ignoring
+                    # ``or _kg_structurally_complete(c, mentries)`` clause was
+                    # the Aug 2026 requeue-revert hole: a peer-sync manifest
+                    # re-merge (racing the force-requeue POST with stale
+                    # in-memory tombstones on the other gunicorn worker)
+                    # resurrected the just-deleted July ``_json`` entries
+                    # within ~5 min, structural-complete saw "entry present"
+                    # -> dropped the fresh tombstones -> GET prune evicted the
+                    # 4 orphan* codes from the queue and the requeue silently
+                    # reverted. Its two historical justifications are obsolete:
+                    # split parents are handled by the coverage oracle (blocks
+                    # count, with after_ts on the newest), and ``_requeue`` is
+                    # no longer re-stamped on re-push (this very guard).
+                    if mentries is not None and _requeue_recompleted(
+                            c, _existing_rq, mentries):
+                        # Genuinely re-completed since the requeue: drop this
+                        # KG's _requeue + product tombstones (memory AND disk)
+                        # so the satisfied-tombstone sweep / prune drops it
+                        # from the queue.
+                        import re as _re_rq
+                        _drop = [k for k in list(_MANIFEST_TOMBSTONES)
+                                 if _re_rq.match(
+                                     r'^' + _re_rq.escape(c) + r'(-[a-z][-a-z0-9]*)?_',
+                                     k)]
+                        _drop_tombstone_keys(_drop)
+                    # Incomplete OR complete: re-push is idempotent -> no re-stamp,
+                    # no manifest deletion. The code stays in the queue (it is
+                    # appended to ``codes`` after this loop regardless).
+                    continue
+                _MANIFEST_TOMBSTONES[c + '_requeue'] = ts
+                tombstoned.append(c + '_requeue')
+                for key in partial_keys:
+                    del mentries[key]
+                    _MANIFEST_TOMBSTONES[key] = ts
+                    tombstoned.append(key)
+                    changed = True
+            if changed and mentries is not None:
+                try:
+                    import tempfile as _tf
+                    fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+                    try:
+                        with os.fdopen(fd, 'w') as f:
+                            json.dump({'entries': mentries}, f, indent=2, sort_keys=True)
+                        os.replace(tmp, manifest_path)
+                    except BaseException:
+                        try: os.unlink(tmp)
+                        except OSError: pass
+                except Exception:
+                    pass
         if tombstoned:
             try:
                 _persist_tombstones_merged()
@@ -6988,30 +7001,31 @@ def processing_manifest_delete(key):
     manifest_path = Path('data/austria_processor/zenodo_manifest.json')
     if not manifest_path.exists():
         return jsonify({'error': 'no manifest'}), 404
-    try:
-        data = json.loads(manifest_path.read_text())
-        entries = data.get('entries', data)
-        if key not in entries:
-            return jsonify({'error': f'{key} not found'}), 404
-        del entries[key]
-        import tempfile as _tf
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+    with _mf_lock():
         try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump({'entries': entries}, f, indent=2, sort_keys=True)
-            os.replace(tmp, manifest_path)
-        except BaseException:
-            try: os.unlink(tmp)
-            except OSError: pass
-            raise
-        # Add tombstone so sync thread doesn't re-merge stale entries from peers
-        import datetime as _dt
-        _MANIFEST_TOMBSTONES[key] = _dt.datetime.utcnow().isoformat()
-        _persist_tombstones_merged()
-        return jsonify({'deleted': key, 'remaining': len(entries)})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+            data = json.loads(manifest_path.read_text())
+            entries = data.get('entries', data)
+            if key not in entries:
+                return jsonify({'error': f'{key} not found'}), 404
+            del entries[key]
+            import tempfile as _tf
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'entries': entries}, f, indent=2, sort_keys=True)
+                os.replace(tmp, manifest_path)
+            except BaseException:
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
+            # Add tombstone so sync thread doesn't re-merge stale entries from peers
+            import datetime as _dt
+            _MANIFEST_TOMBSTONES[key] = _dt.datetime.utcnow().isoformat()
+            _persist_tombstones_merged()
+            return jsonify({'deleted': key, 'remaining': len(entries)})
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
 
 
 @app.route('/api/v1/manifest/push', methods=['POST'])
@@ -7065,31 +7079,32 @@ def api_manifest_push():
 
     # Atomic read-modify-write of local manifest.
     manifest_path = Path('data/austria_processor/zenodo_manifest.json')
-    try:
-        local = {}
-        if manifest_path.exists():
-            md = json.loads(manifest_path.read_text())
-            local = md.get('entries', md)
-        cur = local.get(key)
-        cur_ts = (cur.get('uploaded_at') or '') if isinstance(cur, dict) else ''
-        if cur is not None and not _manifest_entry_newer(cur, entry):
-            return jsonify({'noop': 'not_newer', 'cur_ts': cur_ts, 'new_ts': new_ts})
-        local[key] = entry
-        import tempfile as _tf
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+    with _mf_lock():
         try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump({'entries': local}, f, indent=2, sort_keys=True)
-            os.replace(tmp, manifest_path)
-        except BaseException:
-            try: os.unlink(tmp)
-            except OSError: pass
-            raise
-        return jsonify({'merged': key, 'previous_ts': cur_ts, 'new_ts': new_ts,
-                        'total_entries': len(local)})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+            local = {}
+            if manifest_path.exists():
+                md = json.loads(manifest_path.read_text())
+                local = md.get('entries', md)
+            cur = local.get(key)
+            cur_ts = (cur.get('uploaded_at') or '') if isinstance(cur, dict) else ''
+            if cur is not None and not _manifest_entry_newer(cur, entry):
+                return jsonify({'noop': 'not_newer', 'cur_ts': cur_ts, 'new_ts': new_ts})
+            local[key] = entry
+            import tempfile as _tf
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'entries': local}, f, indent=2, sort_keys=True)
+                os.replace(tmp, manifest_path)
+            except BaseException:
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
+            return jsonify({'merged': key, 'previous_ts': cur_ts, 'new_ts': new_ts,
+                            'total_entries': len(local)})
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
 
 
 @app.route('/api/v1/manifest/reconcile', methods=['POST'])
@@ -7137,50 +7152,51 @@ def api_manifest_reconcile():
                 best[key] = entry
 
     manifest_path = Path('data/austria_processor/zenodo_manifest.json')
-    local = {}
-    if manifest_path.exists():
-        try:
-            md = json.loads(manifest_path.read_text())
-            local = md.get('entries', md)
-        except Exception:
-            local = {}
+    with _mf_lock():
+        local = {}
+        if manifest_path.exists():
+            try:
+                md = json.loads(manifest_path.read_text())
+                local = md.get('entries', md)
+            except Exception:
+                local = {}
 
-    # Cross-worker correctness: union in tombstones the other worker wrote.
-    _reload_tombstones_from_disk()
-    added = updated = blocked = 0
-    import re as _re2
-    for key, entry in best.items():
-        new_ts = entry.get('uploaded_at') or ''
-        # tombstone gate
-        tomb_ts = _MANIFEST_TOMBSTONES.get(key) or ''
-        if tomb_ts and new_ts <= tomb_ts:
-            blocked += 1
-            continue
-        m = _re2.match(r'^(\d+(?:-[a-z][-a-z0-9]*)?)_', key)
-        if m:
-            rq_ts = _MANIFEST_TOMBSTONES.get(m.group(1) + '_requeue') or ''
-            if rq_ts and new_ts <= rq_ts:
+        # Cross-worker correctness: union in tombstones the other worker wrote.
+        _reload_tombstones_from_disk()
+        added = updated = blocked = 0
+        import re as _re2
+        for key, entry in best.items():
+            new_ts = entry.get('uploaded_at') or ''
+            # tombstone gate
+            tomb_ts = _MANIFEST_TOMBSTONES.get(key) or ''
+            if tomb_ts and new_ts <= tomb_ts:
                 blocked += 1
                 continue
-        cur = local.get(key)
-        if cur is None:
-            local[key] = entry; added += 1
-            continue
-        if _manifest_entry_newer(cur, entry):
-            local[key] = entry; updated += 1
+            m = _re2.match(r'^(\d+(?:-[a-z][-a-z0-9]*)?)_', key)
+            if m:
+                rq_ts = _MANIFEST_TOMBSTONES.get(m.group(1) + '_requeue') or ''
+                if rq_ts and new_ts <= rq_ts:
+                    blocked += 1
+                    continue
+            cur = local.get(key)
+            if cur is None:
+                local[key] = entry; added += 1
+                continue
+            if _manifest_entry_newer(cur, entry):
+                local[key] = entry; updated += 1
 
-    if added or updated:
-        import tempfile as _tf
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
-        try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump({'entries': local}, f, indent=2, sort_keys=True)
-            os.replace(tmp, manifest_path)
-        except BaseException:
-            try: os.unlink(tmp)
-            except OSError: pass
-            raise
+        if added or updated:
+            import tempfile as _tf
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = _tf.mkstemp(dir=manifest_path.parent, suffix='.tmp', prefix='.manifest_')
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'entries': local}, f, indent=2, sort_keys=True)
+                os.replace(tmp, manifest_path)
+            except BaseException:
+                try: os.unlink(tmp)
+                except OSError: pass
+                raise
 
     return jsonify({
         'peers_polled': len(peer_urls),
@@ -10240,6 +10256,22 @@ def admin_pkgstat():
     out = _pkgstat_collect()
     _PKGSTAT_CACHE.update(at=now, out=out)
     return jsonify(out)
+
+
+@app.route('/api/v1/admin/zenodo_verify', methods=['GET', 'POST'])
+def admin_zenodo_verify():
+    """Download one Zenodo product file on THIS host, hash it and check the
+    GeoPackage (detached child, ``zenodo_verify.py``).  POST {key, entry?,
+    force?} starts / returns the job, GET ?key= returns its state."""
+    import zenodo_verify as _zv
+    try:
+        if request.method == 'POST':
+            body = request.get_json(silent=True) or {}
+            return jsonify(_zv.start(str(body.get('key') or ''), body.get('entry'),
+                                     force=bool(body.get('force'))))
+        return jsonify(_zv.status(str(request.args.get('key') or '')))
+    except (KeyError, ValueError) as e:
+        return jsonify({'error': str(e)}), 400
 
 
 @app.route('/api/v1/admin/diskstat', methods=['GET'])
