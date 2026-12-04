@@ -13434,7 +13434,7 @@ def main():
                                       in maybe_split_kg(_parent_kg_d)]
                                      if _parent_kg_d is not None else [])
                             if _sibs and all(b in _done_now for b in _sibs):
-                                clear_strikes(_sp)  # drops block keys too
+                                clear_strikes(_sp, keep_layout=True)  # block keys only: layout stays
                             else:
                                 clear_single_strike(kg_code)
                         else:

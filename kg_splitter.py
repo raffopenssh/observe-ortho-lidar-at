@@ -102,8 +102,12 @@ def clear_single_strike(code: str):
         pass
 
 
-def clear_strikes(kg_code: str):
-    """Remove a KG (and any of its block codes) from strike file on success."""
+def clear_strikes(kg_code: str, keep_layout: bool = False):
+    """Remove a KG (and any of its block codes) from strike file on success.
+    ``keep_layout`` (a split family just completed): drop the block keys
+    only — the parent count is what defines a strike-forced layout, and
+    clearing it would revert the parent to another layout under which the
+    committed codes are residue."""
     import json
     p = _strikes_file_path()
     try:
@@ -111,7 +115,8 @@ def clear_strikes(kg_code: str):
             return
         data = json.loads(p.read_text())
         keys_to_drop = [k for k in data
-                        if k == str(kg_code) or k.startswith(str(kg_code) + "-")]
+                        if (k == str(kg_code) and not keep_layout)
+                        or k.startswith(str(kg_code) + "-")]
         if not keys_to_drop:
             return
         for k in keys_to_drop:
@@ -169,6 +174,9 @@ def force_split(kg_code: str) -> int:
                 data = {}
         cur = int(data.get(str(kg_code), 0))
         new = max(cur, ADAPTIVE_SPLIT_THRESHOLD)
+        _pu = _pin_unsplit_strikes(str(kg_code))
+        if _pu is not None:
+            new = max(new, _pu + 1)      # deterministic evidence outvotes an unsplit pin
         if new != cur:
             data[str(kg_code)] = new
             tmp = p.with_suffix(".tmp")
@@ -225,6 +233,93 @@ def _directional_label(cx, cy, kg_cx, kg_cy, n_blocks):
     return ns or ew or "center"
 
 
+# === SECTION: pinned split layout (kg_split_layout_r1.json) ===
+# A block CODE must name one rectangle for ever.  Until 2026-12 the layout
+# was recomputed on every call from the parent bbox + the mutable strike
+# counter, and labels were reused between layouts — so a re-run of a
+# committed code under a later strike count (or after the strikes were
+# cleared on success) produced a different rectangle under the same name:
+# 91007 (Aug + Dec 2026), 57306, 91123, the 220 codes retired by
+# stale_blocks.py.  Two rules end that class:
+#   1. ``kg_split_layout_r1.json`` (git, built by tools/build_split_pin.py
+#      from the committed v2.4 products) pins every split parent to its
+#      explicit block rectangles and every "completed unsplit although the
+#      rule would split" parent to unsplit.  Strikes never move a pinned
+#      split parent.  A v2.5 run therefore reproduces the v2.4 rectangles
+#      one for one.
+#   2. A strike-forced layout of a parent that is not pinned split gets
+#      *tagged* labels (``north-1402`` = layout of 14 blocks, 2nd north):
+#      codes of two different layouts can never collide.
+# docs/austria-processor.md → Pinned split layout.
+_PIN = {"mtime": None, "data": None}
+_PIN_TOL = 1e-7
+
+
+def _pin_path():
+    import os
+    from pathlib import Path
+    return Path(os.environ.get("SRTM_SPLIT_PIN") or (Path(__file__).resolve().parent / "kg_split_layout_r1.json"))
+
+
+def _pin_data() -> dict:
+    import json
+    p = _pin_path()
+    try:
+        mt = p.stat().st_mtime_ns
+    except OSError:
+        return {}
+    if _PIN["mtime"] != mt:
+        try:
+            _PIN["data"] = json.loads(p.read_text())
+        except Exception:
+            _PIN["data"] = {}
+        _PIN["mtime"] = mt
+    return _PIN["data"] or {}
+
+
+def _bbox_matches(kg: dict, ref) -> bool:
+    bb = kg.get("bbox") or {}
+    try:
+        cur = (bb["min_lon"], bb["min_lat"], bb["max_lon"], bb["max_lat"])
+        return all(abs(float(a) - float(b)) <= _PIN_TOL for a, b in zip(cur, ref))
+    except Exception:
+        return False
+
+
+def pinned_layout(kg: dict):
+    """``("split", [block dicts])`` / ``("unsplit", strikes_at_pin)`` / ``None``.
+    The pin only applies to the parent bbox it was built for (frozen
+    revision-1 bbox) — any other bbox falls back to the computed layout."""
+    d = _pin_data()
+    code = str(kg.get("kg_code") or "")
+    e = (d.get("split") or {}).get(code)
+    if e and _bbox_matches(kg, e.get("bbox") or ()):
+        blocks = []
+        n = len(e["blocks"])
+        for i, (bc, r) in enumerate(e["blocks"].items()):
+            label = bc.split("-", 1)[1]
+            b = dict(kg)
+            b["kg_code"] = bc
+            b["kg_name"] = f"{kg.get('kg_name', '')} ({label})"
+            b["bbox"] = {"min_lon": r[0], "min_lat": r[1], "max_lon": r[2], "max_lat": r[3]}
+            b["_parent_kg_code"] = code
+            b["_block_index"] = i
+            b["_block_label"] = label
+            b["_n_blocks"] = n
+            b["_layout_pinned"] = True
+            blocks.append(b)
+        return ("split", blocks)
+    u = (d.get("unsplit") or {}).get(code)
+    if u is not None and _bbox_matches(kg, u.get("bbox") or ()):
+        return ("unsplit", int(u.get("strikes") or 0))
+    return None
+
+
+def _pin_unsplit_strikes(kg_code: str):
+    u = (_pin_data().get("unsplit") or {}).get(str(kg_code))
+    return None if u is None else int(u.get("strikes") or 0)
+
+
 def maybe_split_kg(kg: dict) -> list:
     """Check if a KG needs splitting and return block dicts.
 
@@ -263,6 +358,16 @@ def maybe_split_kg(kg: dict) -> list:
     strikes = _get_strike_count(str(kg_code))
     forced = strikes >= ADAPTIVE_SPLIT_THRESHOLD
 
+    pin = pinned_layout(kg)
+    if pin is not None:
+        if pin[0] == "split":
+            return pin[1]            # strikes never move a pinned layout
+        # pinned unsplit: holds until strikes recorded AFTER the pin say
+        # otherwise (runtime oversize abort → force_split, repeated OOM)
+        if strikes < max(ADAPTIVE_SPLIT_THRESHOLD, pin[1] + 1):
+            return [kg]
+        forced = True
+
     if n_tiles <= MAX_TILES_PER_BLOCK and not forced:
         return [kg]
 
@@ -291,10 +396,10 @@ def maybe_split_kg(kg: dict) -> list:
             log.debug("KG %s (%s): %d tiles > %d limit → splitting into %d blocks",
                       kg_code, kg_name, n_tiles, MAX_TILES_PER_BLOCK, n_blocks)
 
-    return _split_bbox_grid(kg, n_blocks)
+    return _split_bbox_grid(kg, n_blocks, tagged=forced)
 
 
-def _split_bbox_grid(kg, n_blocks):
+def _split_bbox_grid(kg, n_blocks, tagged=False):
     """Split KG bbox into a grid of blocks."""
     kg_code = kg["kg_code"]
     bb = kg["bbox"]
@@ -389,6 +494,20 @@ def _split_bbox_grid(kg, n_blocks):
 
     for b in blocks:
         b["_n_blocks"] = len(blocks)
+
+    if tagged:
+        # strike-forced layout: the label number carries the layout
+        # (<n_blocks>*100 + running index) so its codes cannot collide with
+        # any other layout of the same parent; shape stays [a-z]+-[0-9]+
+        seq = defaultdict(int)
+        n = len(blocks)
+        for b in blocks:
+            direction = b["_block_label"].rsplit("-", 1)[0] if b["_block_label"][-1].isdigit() else b["_block_label"]
+            seq[direction] += 1
+            label = f"{direction}-{n * 100 + seq[direction]}"
+            b["kg_code"] = f"{kg_code}-{label}"
+            b["kg_name"] = f"{kg.get('kg_name', '')} ({label})"
+            b["_block_label"] = label
 
     return blocks
 
