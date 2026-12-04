@@ -695,12 +695,81 @@ def _live_blocks(parent: str, entries: dict) -> list[str]:
     return sorted(out)
 
 
+_CELL_COVER_CACHE: dict = {}
+
+
+def _cells_covered(parent: str, entries: dict) -> bool:
+    """Does every declared cell of *parent* lie inside a committed product
+    bbox?  The rectangle oracle asks more — the whole parent *bbox* — and
+    so stays false for ever when a block re-run under a drifted split
+    layout leaves a strip of the bbox that no cell of the KG touches
+    (91007, 2026-11-23: ``northeast-2`` re-run 1 km narrower; the strip is
+    a neighbour KG's ground, 0 of 221 849 cells in it — the file kept
+    ``partial_cells`` and the public tier showed ``v2.4-pending`` for
+    11 days).  Conservative: unreadable block bbox / no merged file → False."""
+    try:
+        import app as _app
+        p = path_for(parent)
+        rects = []
+        pre = parent + "-"
+        for k, e in entries.items():
+            if not k.endswith("_json") or not _committed(e):
+                continue
+            c = k[:-5]
+            if c == parent:
+                return True          # own unsplit product: the rectangle rule already said yes
+            if not c.startswith(pre):
+                continue
+            bb = _app._read_bbox_cheap(c, None)
+            if bb is None:
+                return False
+            rects.append(tuple(float(v) for v in bb))
+        if not rects or not p.exists():
+            return False
+        key = (p.stat().st_mtime_ns, tuple(sorted(rects)))
+        hit = _CELL_COVER_CACHE.get(parent)
+        if hit and hit[0] == key:
+            return hit[1]
+        import h3
+        obs = _read_compact(p, want_lu=False)["obs"]
+        ids = obs[:, :8].copy().view("<u8").reshape(-1)
+        del obs
+        ll = np.array([h3.cell_to_latlng(h3.int_to_str(int(i))) for i in ids], np.float64).reshape(-1, 2)
+        eps = 1e-9
+        # cells beyond the processing bbox (bbox revision 2 view) are the
+        # sliver sweep's business, not the block layout's
+        pb = _app._parent_bbox_from_index(parent)
+        if pb is None:
+            return False
+        left = ((ll[:, 1] >= pb[0] - eps) & (ll[:, 1] <= pb[2] + eps)
+                & (ll[:, 0] >= pb[1] - eps) & (ll[:, 0] <= pb[3] + eps))
+        n_in = int(left.sum())
+        for w, s, e_, n in rects:
+            left &= ~((ll[:, 1] >= w - eps) & (ll[:, 1] <= e_ + eps) & (ll[:, 0] >= s - eps) & (ll[:, 0] <= n + eps))
+            if not left.any():
+                break
+        ok = n_in > 0 and not bool(left.any())
+        _CELL_COVER_CACHE[parent] = (key, ok)
+        if ok:
+            log.info("ne_ingest: %s complete by cells — bbox has an uncovered strip, none of the %d declared cells in it",
+                     parent, n_in)
+        return ok
+    except Exception as ex:  # noqa: BLE001
+        log.warning("ne_ingest: cell coverage check %s: %s", parent, ex)
+        return False
+
+
 def _coverage_complete(parent: str, entries: dict) -> bool:
+    """Parent complete for the cells corpus: the rectangle oracle
+    (``app._kg_coverage_complete``), or — when it says no — every declared
+    cell inside a committed product bbox (``_cells_covered``)."""
     try:
         from app import _kg_coverage_complete as _cc
-        return bool(_cc(parent, entries)[0])
+        if bool(_cc(parent, entries)[0]):
+            return True
     except Exception:
         return False
+    return _cells_covered(parent, entries)
 
 
 def heal_incomplete_merges(idx: dict, entries: dict, max_n: int = 10) -> list[str]:
