@@ -47,6 +47,14 @@ def rss_mb() -> float:
         return 0.0
 
 
+def _malloc_trim() -> None:
+    try:
+        import ctypes
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def cgroup_memory() -> dict:
     """current/high/max of our cgroup + PSI 'some avg10' — the throttling evidence."""
     out = {}
@@ -328,6 +336,7 @@ class MemoryWatchdog:
                 # actual shedding: log it and reset the back-off
                 self.sheds += 1
                 gc.collect()
+                _malloc_trim()       # hand freed arenas back, else RSS never falls
                 self._shed_backoff = 30.0
                 log.warning('memory watchdog: rss %.0f MB ≥ soft %.0f MB — shed caches %s → rss %.0f MB',
                             rss, self.soft_mb, dropped, rss_mb())

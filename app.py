@@ -1622,6 +1622,13 @@ def _sync_peer_data():
                         entry_ts = entry.get('uploaded_at', '') or ''
                         if not entry_ts or entry_ts <= tombstone_ts:
                             continue
+                    # 2.4 legacy clean-up: ``status=removed`` (size 0) records
+                    # are kept as markers only — the file is gone on Zenodo
+                    # for good. They are not tombstoned and (old splits) have
+                    # no v2 blob, so every director wake re-requested ~200 of
+                    # them and collected ~200 404s (Dec 2026).
+                    if entry.get('status') == 'removed':
+                        continue
                     code = key.replace('_json', '')
                     # v2 rollout: once the code's v2 blob is in the primary
                     # store the v1 file is gone on purpose — never re-fetch.
