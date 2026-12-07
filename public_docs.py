@@ -870,6 +870,15 @@ GET /api/v1/trees/bbox?bbox=…[&min_height=3][&max_height=…][&limit=2000][&re
       covers the pending list, so it flips when the KG lands; no-store only on a transient index
       error). A bbox outside Austria is ready:true, kgs:[] + note. ETag / Last-Modified are CORS-exposed. Chunks of a tile are decoded once and
       shared by all bands / concurrent calls (server ms ≈ 10 for a warm 0.025° tile band).
+      Cache key = the PARSED request (bbox to 1e-6°, defaults filled in, fixed parameter order): '14.1250',
+      '14.125' and '14.125000', any parameter order and unknown parameters share one ETag and one entry.
+      X-Cache: HIT | HIT-DISK | HIT-SLICE on cache answers. HIT-SLICE: a format=columns box (fields incl.
+      lon,lat; h_m too when it crosses a tile line) covered by <= 4 tiles of the 0.025° grid is cut from
+      those tiles when all of them are cached with the same parameters — milliseconds, never queued or
+      limited. Such a body has dropped_qa: null, meta.sliced_from = [tile bboxes], and tests the box edge on
+      the served 1e-6° coordinates (an apex within 4 cm of the edge may differ from a scan). So: load the
+      0.025° tile first where you can, then any smaller box inside it is free. A cold 0.01° box is itself
+      ~4x cheaper than a cold tile (it decodes ~1/4 of the chunks).
     User-reported species + user-added trees ride along sparsely ("user" / "added" blocks, row keys
     taxon / taxon_n / taxon_v / height_user_m / dbh_cm) only where someone reported one — see #tree-species.
     Measured apices that fall just outside their file's cell set and are no twin of a served tree are

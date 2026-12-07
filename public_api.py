@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 
@@ -198,7 +199,8 @@ def _guard_dict() -> dict:
          'clients': sg.CLIENTS.stats(),
          'trees': {'gate': TREES_GATE.stats(), 'single_flight_followers': _TREES_SF.followers,
                    'body_mem': _TREES_BODY.stats() if hasattr(_TREES_BODY, 'stats') else None,
-                   'body_disk': _TREES_DISK.stats()}}
+                   'body_disk': _TREES_DISK.stats(),
+                   'slice': {'n': _TREES_SLICE['n'], 'ms_avg': round(_TREES_SLICE['ms'] / max(1, _TREES_SLICE['n']), 1)}}}
     try:
         import hillshade_tiles as _hs
         d['tiles'] = _hs.stats()
@@ -414,11 +416,140 @@ _TREES_BODY_TTL = 600.0
 # everything beyond fails fast with Retry-After (service_guard.HeavyGate; docs/public-reliability.md).
 TREES_GATE = sg.HeavyGate('trees', 2, 10, 8.0, per_client=6, per_client_friend=10, env='TREES_MAX_CONCURRENT')
 _TREES_SF = sg.SingleFlight(wait_s=12.0)
+_TREES_SLICE = {'n': 0, 'ms': 0.0}     # small boxes answered from cached grid tiles (X-Cache: HIT-SLICE)
 # Finished bodies on disk, shared by both workers and surviving a recycle.  Only tiles whose
 # Cache-Control is the day-long one (ready, no reader flags / human reports in its KGs): the
 # entry lives exactly as long as a browser may keep the same body under the same ETag.
 import body_cache as _body_cache
 _TREES_DISK = _body_cache.DiskBodyCache('trees', 384, ttl_s=float(TREES_MAX_AGE), env='TREES_DISK_MB')
+
+
+TREES_TILE = 0.025              # the grid clients are asked to use; smaller boxes are cut from cached tiles
+
+
+def _trees_canon(bb, q: dict) -> str:
+    return '|'.join(['%.6f,%.6f,%.6f,%.6f' % tuple(bb), q['kind'], q['fmt'], ','.join(q['fields'] or ()),
+                     repr(float(q['min_h'])), '' if q['max_h'] is None else repr(float(q['max_h'])),
+                     str(int(q['limit'])), str(int(q['realistic'])), ','.join(q['types'] or ()),
+                     str(int(q['notes'])), str(int(q['off_file']))])
+
+
+def _trees_tag(bb, q: dict):
+    """→ (etag, bbox_state, urev, hrev, frev).  Strong ETag from the per-KG NE file state
+    (neo1_digest changes only when a KG is reprocessed / re-ingested) + the canonical query +
+    code revision.  Index-only: computed BEFORE any scan so a matching If-None-Match is free."""
+    import ne_trees
+    kind = q['kind']
+    st = ne_trees.bbox_state(*bb)
+    state = '|'.join(st['digests']) + '\np=' + ','.join(st['pending']) + '\nn=' + ','.join(st['not_processed'])
+    # user-reported taxa / added trees (tree_user.py): their newest revision in
+    # these KGs joins the ETag — only when there is one, so untouched KGs keep
+    # their day-long cache entries.
+    urev = hrev = 0
+    if kind == 'trees':
+        try:
+            import tree_user
+            urev = tree_user.kgs_rev(st['kgs'])
+            hrev = tree_user.kgs_rev(st['kgs'], human=True) if urev else 0   # machine-added trees (auto-rebin) keep the day
+        except Exception:  # noqa: BLE001
+            urev = hrev = 0
+    if urev:
+        state += f'\nu2={urev}'      # u2: machine-added trees are rows, not an `added` block (2026-11-27)
+    if kind == 'trees' and st.get('linear'):
+        state += '\nl=' + st['linear']       # linear-noise runs (ne_linear.py) of these KGs changed
+    # reader flags (spurious / same-tree …) of these KGs: their state joins the ETag — again only where
+    # there is one — so a flag, a retract or a moderation shows on the next revalidation, in every worker.
+    frev = ''
+    if q['realistic']:
+        try:
+            frev = ne_trees.flags_token(st['kgs'])
+        except Exception:  # noqa: BLE001
+            frev = ''
+    if frev:
+        state += '\nf=' + frev
+    etag = '"t-' + hashlib.sha256((state + '\n' + _trees_canon(bb, q) + '\n' + TREES_REV).encode()).hexdigest()[:20] + '"'
+    return etag, st, urev, hrev, frev
+
+
+def _trees_tiles(bb):
+    """The ≤ 4 grid tiles covering ``bb``, or None when bb is itself a grid tile / needs more."""
+    T = TREES_TILE
+    w, s, e, n = bb
+    i0, i1 = math.floor(w / T + 1e-6), math.ceil(e / T - 1e-6)
+    j0, j1 = math.floor(s / T + 1e-6), math.ceil(n / T - 1e-6)
+    if i1 <= i0 or j1 <= j0 or (i1 - i0) * (j1 - j0) > 4:
+        return None
+    if (i1 - i0, j1 - j0) == (1, 1) and abs(w - i0 * T) < 1e-6 and abs(e - i1 * T) < 1e-6 \
+            and abs(s - j0 * T) < 1e-6 and abs(n - j1 * T) < 1e-6:
+        return None
+    return [(round(i * T, 6), round(j * T, 6), round((i + 1) * T, 6), round((j + 1) * T, 6))
+            for j in range(j0, j1) for i in range(i0, i1)]
+
+
+def _trees_slice(bb, q: dict, st: dict, urev: int):
+    """Answer a small ``format=columns`` box from the cached bodies (memory / disk) of the grid
+    tiles that cover it — no chunk work, no gate.  None unless EVERY covering tile is warm, complete
+    (not truncated) and free of row-indexed blocks.  Rows: w <= lon <= e on the served (1e-6°)
+    coordinates, so an apex within 5e-7° (4 cm) of the box edge may differ from a fresh scan."""
+    if q['fmt'] != 'columns' or _orjson is None or not st['ready']:
+        return None
+    f = q['fields']
+    if 'lon' not in f or 'lat' not in f:
+        return None
+    tiles = _trees_tiles(bb)
+    if not tiles or (len(tiles) > 1 and 'h_m' not in f):
+        return None
+    import ne_trees
+    import numpy as np
+    pq = dict(q, limit=ne_trees.MAX_LIMIT_COLUMNS)
+    got = []
+    for tb in tiles:
+        tag, tst, _u, th, tf = _trees_tag(tb, pq)
+        hit = _TREES_BODY.get(tag)
+        gz = hit[1] if (hit is not None and time.time() - hit[0] < _TREES_BODY_TTL) else None
+        if gz is None and tst['ready'] and not (th or tf):
+            gz = _TREES_DISK.get(tag)
+            if gz is not None:
+                _TREES_BODY.put(tag, (time.time(), gz))
+        if gz is None:
+            return None
+        got.append((tb, gz))
+    w, s, e, n = bb
+    cols = {k: [] for k in f}
+    for tb, gz in got:
+        d = _orjson.loads(gzip.decompress(gz))
+        if d.get('truncated') or not d.get('ready') or list(d.get('fields') or ()) != list(f) \
+                or any(d.get(k) for k in ('user', 'added', 'reported', 'merged')):
+            return None
+        c = d['columns']
+        if not d.get('count'):
+            continue
+        lon = np.asarray(c['lon'], np.float64); lat = np.asarray(c['lat'], np.float64)
+        # every tile body holds exactly the apices whose TRUE position is inside that tile, so tiles
+        # never share a row; only the box's own edges are tested (on the served 1e-6° coordinates)
+        m = (lon >= w) & (lon <= e) & (lat >= s) & (lat <= n)
+        idx = np.flatnonzero(m).tolist()
+        for k in f:
+            ck = c[k]
+            cols[k].extend([ck[i] for i in idx])
+    cnt = len(cols['lon'])
+    if len(got) > 1 and cnt:
+        order = np.argsort(-np.asarray(cols['h_m'], np.float64), kind='stable').tolist()
+        cols = {k: [v[i] for i in order] for k, v in cols.items()}
+    lim = int(q['limit'])
+    truncated = cnt > lim
+    if truncated:
+        cols = {k: v[:lim] for k, v in cols.items()}; cnt = lim
+    kind = q['kind']
+    meta = dict(docs.TREES_META if kind == 'trees' else docs.STRUCTURES_META, realistic=q['realistic'],
+                min_height=q['min_h'], max_height=q['max_h'], limit=lim, max_limit=ne_trees.MAX_LIMIT_COLUMNS,
+                chunks_scanned=0, ms=0, sliced_from=[list(tb) for tb, _g in got],
+                columns_note=docs.TREES_COLUMNS_NOTE)
+    body = {'bbox': list(bb), 'objects': kind, 'format': 'columns', 'fields': list(f), 'order': 'height_desc',
+            'columns': cols, 'count': cnt, 'truncated': truncated, 'dropped_qa': None,
+            **({'rev': urev} if urev else {}), 'kgs': st['kgs'], 'ready': True, 'meta': _meta(**meta)}
+    return _orjson.dumps(body)
+
 
 
 def _trees_hit(body_gz: bytes, hdrs: dict, gz_ok: bool, how: str):
@@ -486,38 +617,16 @@ def trees_bbox():
         bad = [f for f in fields if f not in ne_trees.COLUMN_FIELDS[kind]]
         if bad:
             return _err(f'unknown fields: {",".join(bad)}', 400, allowed=list(ne_trees.COLUMN_FIELDS[kind]))
-    # Strong ETag from the per-KG NE file state (neo1_digest changes only when
-    # a KG is reprocessed / re-ingested) + the canonical query + code revision.
-    # Computed BEFORE the scan so a matching If-None-Match is index-only.
-    st = ne_trees.bbox_state(*bb)
-    canon = '&'.join(f'{k}={v}' for k, v in sorted(request.args.items(multi=True)) if k != 'pretty')
-    state = '|'.join(st['digests']) + '\np=' + ','.join(st['pending']) + '\nn=' + ','.join(st['not_processed'])
-    # user-reported taxa / added trees (tree_user.py): their newest revision in
-    # these KGs joins the ETag — only when there is one, so untouched KGs keep
-    # their day-long cache entries.
-    urev = hrev = 0
-    if kind == 'trees':
-        try:
-            import tree_user
-            urev = tree_user.kgs_rev(st['kgs'])
-            hrev = tree_user.kgs_rev(st['kgs'], human=True) if urev else 0   # machine-added trees (auto-rebin) keep the day
-        except Exception:  # noqa: BLE001
-            urev = hrev = 0
-    if urev:
-        state += f'\nu2={urev}'      # u2: machine-added trees are rows, not an `added` block (2026-11-27)
-    if kind == 'trees' and st.get('linear'):
-        state += '\nl=' + st['linear']       # linear-noise runs (ne_linear.py) of these KGs changed
-    # reader flags (spurious / same-tree …) of these KGs: their state joins the ETag — again only where
-    # there is one — so a flag, a retract or a moderation shows on the next revalidation, in every worker.
-    frev = ''
-    if realistic:
-        try:
-            frev = ne_trees.flags_token(st['kgs'])
-        except Exception:  # noqa: BLE001
-            frev = ''
-    if frev:
-        state += '\nf=' + frev
-    etag = '"t-' + hashlib.sha256((state + '\n' + canon + '\n' + TREES_REV).encode()).hexdigest()[:20] + '"'
+    if fmt == 'columns' and fields is None:
+        fields = tuple(ne_trees.DEFAULT_COLUMNS[kind])
+    min_h = max(0.0, min_h)
+    # Canonical query = the PARSED values in a fixed order (2026-12-07): '14.1250', '14.125' and
+    # '14.125000', any parameter order, spelled-out defaults and unknown parameters (cache busters)
+    # all share one ETag and one cache entry.
+    q = {'kind': kind, 'fmt': fmt, 'fields': fields if fmt == 'columns' else None, 'min_h': min_h, 'max_h': max_h,
+         'limit': limit, 'realistic': realistic, 'types': tuple(sorted(types)) if types else None,
+         'notes': notes, 'off_file': off_file}
+    etag, st, urev, hrev, frev = _trees_tag(bb, q)
     cacheable = st['ready']
     # Ready → a day of freshness. Not ready (a KG of the bbox still pending) →
     # *no-cache*, not no-store: the browser keeps the body and revalidates with
@@ -540,6 +649,17 @@ def trees_bbox():
         r = _trees_cached(etag, hdrs, gz_ok, disk_ok)
         if r is not None:
             return r
+        t0 = time.time()
+        try:
+            raw = _trees_slice(bb, q, st, urev)
+        except Exception:  # noqa: BLE001
+            log.exception('trees slice %s', bb); raw = None
+        if raw is not None:
+            gzd = gzip.compress(raw, 6 if len(raw) < 512 * 1024 else 1)
+            if len(gzd) <= 2 * 2 ** 20:
+                _TREES_BODY.put(etag, (time.time(), gzd))       # memory only: the tile on disk is the durable copy
+            _TREES_SLICE['n'] += 1; _TREES_SLICE['ms'] += (time.time() - t0) * 1000
+            return _trees_hit(gzd, hdrs, gz_ok, 'HIT-SLICE')
     # Cold: same tile asked N times at once → one computes (single flight), and at most
     # TREES_GATE.max_concurrent tiles compute per worker; the rest queue briefly or get
     # 503/429 + Retry-After in a millisecond.  On-box callers (CLI, tests) skip the gate.

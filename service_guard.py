@@ -344,11 +344,46 @@ def client_key(request) -> str:
     security check).  Anything not arriving on loopback (a direct LAN
     connection to the 0.0.0.0 listener) is keyed on its socket address and
     its headers are ignored."""
+    tk = request.headers.get('X-Friend-Token')
+    if tk:
+        k = _friend_token_key(tk)
+        if k:
+            return k
     xff = request.headers.get('X-Forwarded-For')
     ra = request.remote_addr or ''
     if xff and _from_proxy(ra):
         return xff.split(',')[-1].strip() or 'unknown'
     return ra or 'unknown'
+
+
+# Sibling services whose egress address is not stable (exe.dev) identify themselves with a shared
+# secret instead: header ``X-Friend-Token``, one token per line (>= 24 chars, ``#`` comments) in
+# ``data/rate_friend_tokens`` (gitignored, 0600, re-read every 30 s).  A valid token makes the
+# rate-limit key ``tok:<hash>`` — one stable client whatever address it comes from — and that key is
+# a friend.  Server-to-server only: never ship the token to a browser.  It grants higher limits,
+# no data and no route.
+FRIEND_TOKENS_PATH = 'data/rate_friend_tokens'
+_FT = {'t': 0.0, 'keys': {}}
+
+
+def _friend_token_key(tok: str) -> str | None:
+    import hashlib
+    now = time.monotonic()
+    if now - _FT['t'] > 30:
+        _FT['t'] = now
+        keys = {}
+        try:
+            for line in open(FRIEND_TOKENS_PATH):
+                line = line.split('#')[0].strip()
+                if len(line) >= 24:
+                    h = hashlib.sha256(line.encode()).hexdigest()
+                    keys[h] = 'tok:' + h[:10]
+        except OSError:
+            pass
+        _FT['keys'] = keys
+    if not _FT['keys'] or len(tok) > 200:
+        return None
+    return _FT['keys'].get(hashlib.sha256(tok.strip().encode()).hexdigest())
 
 
 def _from_proxy(addr: str) -> bool:
@@ -391,6 +426,8 @@ class ClientGuard:
         self.inflight_rejected = 0
 
     def _is_friend(self, key: str) -> bool:
+        if key.startswith('tok:'):          # only client_key() mints these, from a valid X-Friend-Token
+            return True
         now = time.monotonic()
         if now - self._friends_t > 30:
             self._friends_t = now
