@@ -386,6 +386,29 @@ def _friend_token_key(tok: str) -> str | None:
     return _FT['keys'].get(hashlib.sha256(tok.strip().encode()).hexdigest())
 
 
+def token_tier(request) -> str | None:
+    """Answer for a caller that PRESENTED ``X-Friend-Token``: ``'friend'`` when it is one of ours,
+    ``'standard'`` when not (typo, stale file) — echoed as ``X-Client-Tier`` so a sibling can verify
+    its own configuration; ``None`` without the header.  Counts accepted tokens for ``?guard=1``."""
+    tk = request.headers.get('X-Friend-Token')
+    if not tk:
+        return None
+    k = _friend_token_key(tk)
+    if not k:
+        _FT['bad'] = _FT.get('bad', 0) + 1
+        return 'standard'
+    s = _FT.setdefault('seen', {}).setdefault(k, [0, 0.0])
+    s[0] += 1
+    s[1] = time.time()
+    return 'friend'
+
+
+def token_stats() -> dict:
+    now = time.time()
+    return {'loaded': len(_FT['keys']), 'rejected': _FT.get('bad', 0),
+            'seen': {k: {'n': v[0], 'age_s': round(now - v[1], 1)} for k, v in _FT.get('seen', {}).items()}}
+
+
 def _from_proxy(addr: str) -> bool:
     try:
         import ipaddress
@@ -485,7 +508,7 @@ class ClientGuard:
         with self._lock:
             top = sorted(self._in.items(), key=lambda kv: -kv[1])[:5]
         return {'rate': self._rl.stats(), 'friend_rate': self._rl_friend.stats(),
-                'friends': [str(n) for n in self._friends],
+                'friends': [str(n) for n in self._friends], 'friend_tokens': token_stats(),
                 'inflight_max': self.inflight_max, 'inflight_friend': self.inflight_friend,
                 'inflight_rejected': self.inflight_rejected, 'inflight_top': top}
 

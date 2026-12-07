@@ -142,6 +142,9 @@ def _common_headers(resp):
                     resp.headers.add('Vary', 'Accept-Encoding')
         except Exception:  # noqa: BLE001
             pass
+    _tier = sg.token_tier(request)      # only for callers that sent X-Friend-Token: lets them verify it took
+    if _tier:
+        resp.headers['X-Client-Tier'] = _tier
     g._rl_out = (resp.status_code, resp.content_length)
     return resp
 
