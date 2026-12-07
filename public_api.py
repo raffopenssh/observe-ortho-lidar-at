@@ -150,13 +150,14 @@ def _preflight():
     if request.method == 'OPTIONS':
         return Response(status=204)
     g.t0 = time.time()
-    g._rl = req_log.begin(request, tiers.PRIVATE_PREFIX)   # memory attribution (req_log.py)
+    g._rl = req_log.begin(request)   # memory attribution (req_log.py)
     sg.WATCHDOG.check()          # ≤ 1 RSS sample / 5 s / worker; sheds caches or recycles (service_guard)
     # whole-tier fairness (service_guard.ClientGuard): generous per-client rate +
     # in-flight cap.  /k is token-gated fleet traffic, on-box probes are exempt;
     # tiles count for rate only (own render gate bounds their thread use).
     p = request.path or ''
-    if not sg.is_local(request):
+    # /api/v1/health must never answer 429: it is how a client tells "limited" from "down"
+    if p != '/api/v1/health' and not sg.is_local(request):
         key = sg.client_key(request)
         count = not p.startswith('/tiles/')
         ok, retry, why = sg.CLIENTS.enter(key, count_inflight=count)
@@ -181,7 +182,10 @@ def _guard_leave(_exc):
 
 @app.errorhandler(sg.Overloaded)
 def _overloaded(e):
-    r = _json({'error': 'overloaded', 'detail': 'retry after the indicated delay'}, 503)
+    st = getattr(e, 'status', 503)
+    r = _json({'error': e.kind if st == 429 else 'overloaded', 'reason': e.kind, 'retry_after_s': e.retry_after,
+               'detail': ('per-client limit on heavy requests in flight; honour Retry-After' if st == 429
+                          else 'retry after the indicated delay')}, st)
     r.headers['Retry-After'] = str(e.retry_after)
     r.headers['Cache-Control'] = 'no-store'
     return r
@@ -191,7 +195,10 @@ def _guard_dict() -> dict:
     """Per-worker resource picture (this is one of two gunicorn workers)."""
     d = {'watchdog': sg.WATCHDOG.stats(), 'cgroup': sg.cgroup_memory(),
          'caches': mem_lru.stats_all(), 'caches_total_mb': mem_lru.total_mb(),
-         'clients': sg.CLIENTS.stats()}
+         'clients': sg.CLIENTS.stats(),
+         'trees': {'gate': TREES_GATE.stats(), 'single_flight_followers': _TREES_SF.followers,
+                   'body_mem': _TREES_BODY.stats() if hasattr(_TREES_BODY, 'stats') else None,
+                   'body_disk': _TREES_DISK.stats()}}
     try:
         import hillshade_tiles as _hs
         d['tiles'] = _hs.stats()
@@ -403,6 +410,38 @@ except Exception:  # noqa: BLE001
     _orjson = None
 _TREES_BODY = mem_lru.ByteLRU('trees_body', 24, sizer=lambda v: len(v[1]) + 96, env='TREES_BODY_MB')
 _TREES_BODY_TTL = 600.0
+# Cold tiles are ~1 s of GIL-bound CPU each: admit 2 at a time per worker, queue ≤ 10 for ≤ 8 s,
+# everything beyond fails fast with Retry-After (service_guard.HeavyGate; docs/public-reliability.md).
+TREES_GATE = sg.HeavyGate('trees', 2, 10, 8.0, per_client=6, per_client_friend=10, env='TREES_MAX_CONCURRENT')
+_TREES_SF = sg.SingleFlight(wait_s=12.0)
+# Finished bodies on disk, shared by both workers and surviving a recycle.  Only tiles whose
+# Cache-Control is the day-long one (ready, no reader flags / human reports in its KGs): the
+# entry lives exactly as long as a browser may keep the same body under the same ETag.
+import body_cache as _body_cache
+_TREES_DISK = _body_cache.DiskBodyCache('trees', 384, ttl_s=float(TREES_MAX_AGE), env='TREES_DISK_MB')
+
+
+def _trees_hit(body_gz: bytes, hdrs: dict, gz_ok: bool, how: str):
+    resp = Response(body_gz if gz_ok else gzip.decompress(body_gz), mimetype='application/json')
+    for k, v in hdrs.items():
+        resp.headers[k] = v
+    if gz_ok:
+        resp.headers['Content-Encoding'] = 'gzip'
+        resp.headers.add('Vary', 'Accept-Encoding')
+    resp.headers['X-Cache'] = how
+    return resp
+
+
+def _trees_cached(etag: str, hdrs: dict, gz_ok: bool, disk: bool):
+    hit = _TREES_BODY.get(etag)
+    if hit is not None and time.time() - hit[0] < _TREES_BODY_TTL:
+        return _trees_hit(hit[1], hdrs, gz_ok, 'HIT')
+    if disk:
+        b = _TREES_DISK.get(etag)
+        if b is not None:
+            _TREES_BODY.put(etag, (time.time(), b))
+            return _trees_hit(b, hdrs, gz_ok, 'HIT-DISK')
+    return None
 
 
 @app.route('/api/v1/trees/bbox')
@@ -496,16 +535,31 @@ def trees_bbox():
     # the next reader of the same tile band costs a dict lookup.  Short TTL = the flag caches'.
     gz_ok = 'gzip' in (request.headers.get('Accept-Encoding') or '')
     pretty = bool(request.args.get('pretty'))
-    hit = None if pretty else _TREES_BODY.get(etag)
-    if hit is not None and time.time() - hit[0] < _TREES_BODY_TTL:
-        resp = Response(hit[1] if gz_ok else gzip.decompress(hit[1]), mimetype='application/json')
-        for k, v in hdrs.items():
-            resp.headers[k] = v
-        if gz_ok:
-            resp.headers['Content-Encoding'] = 'gzip'
-            resp.headers.add('Vary', 'Accept-Encoding')
-        resp.headers['X-Cache'] = 'HIT'
-        return resp
+    disk_ok = cacheable and not (hrev or frev)       # day-long Cache-Control only (see _TREES_DISK)
+    if not pretty:
+        r = _trees_cached(etag, hdrs, gz_ok, disk_ok)
+        if r is not None:
+            return r
+    # Cold: same tile asked N times at once → one computes (single flight), and at most
+    # TREES_GATE.max_concurrent tiles compute per worker; the rest queue briefly or get
+    # 503/429 + Retry-After in a millisecond.  On-box callers (CLI, tests) skip the gate.
+    with _TREES_SF.key(etag) as first:
+        if not first and not pretty:
+            r = _trees_cached(etag, hdrs, gz_ok, disk_ok)
+            if r is not None:
+                return r
+        if sg.is_local(request):
+            return _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types, notes, off_file,
+                                  max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok)
+        ck = sg.client_key(request)
+        with TREES_GATE.slot(ck, sg.CLIENTS.is_friend(ck)):
+            return _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types, notes, off_file,
+                                  max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok)
+
+
+def _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types, notes, off_file,
+                   max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok):
+    import ne_trees
     try:
         if fmt == 'columns':
             t = ne_trees.columns_bbox(*bb, kind, fields=fields, min_height=min_h, max_height=max_h, limit=limit,
@@ -575,6 +629,8 @@ def trees_bbox():
         gzd = gzip.compress(raw, 6 if len(raw) < 512 * 1024 else 1)
         if ready and not extra.get('error') and len(gzd) <= 2 * 2 ** 20:
             _TREES_BODY.put(etag, (time.time(), gzd))
+            if disk_ok and hdrs.get('Cache-Control', '').startswith('public, max-age'):
+                _TREES_DISK.put(etag, gzd)
     resp = Response(gzd if (gzd is not None and gz_ok) else raw, mimetype='application/json')
     for k, v in hdrs.items():
         resp.headers[k] = v

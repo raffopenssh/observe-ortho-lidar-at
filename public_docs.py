@@ -923,8 +923,17 @@ GET /tiles/hillshade/{{z}}/{{x}}/{{y}}.png  ·  GET /tiles/slope/{{z}}/{{x}}/{{y
 Fair use (all routes): per client address ≈ 60 r/s sustained (burst ≈ 1800) and
     ≈ 28 requests in flight → 429 + Retry-After ({{error: rate_limited|too_many_in_flight}}).
     Far above what a tiling client needs; honour Retry-After and you will never notice.
+    Heavy routes (/trees/bbox on a tile not yet cached): the service computes a bounded
+    number at once and queues a few for ≤ 8 s; beyond that it answers within milliseconds
+    with 503 + Retry-After ({{error: overloaded, reason, retry_after_s}}), and one client
+    holding more than ≈ 12 uncached tiles in flight gets 429 + Retry-After
+    ({{error: too_many_heavy_in_flight}}). Neither is a failure: wait Retry-After (+ jitter)
+    and repeat the same URL. Keep ≤ 6 /trees/bbox requests in flight, request tiles on the
+    0.025° grid with identical parameters (shared cache; X-Cache: HIT | HIT-DISK), and
+    revalidate with If-None-Match — a 304 is never limited by the heavy gate.
 GET /api/v1/health
-    Liveness probe ({{ok, rss_mb}}; 503 while a worker is recycling). /api/v1/status?guard=1
+    Liveness probe ({{ok, rss_mb, pid}}; never rate-limited; 503 only while that worker is
+    recycling — the two workers have different pids and take turns, a changing pid is not a restart). /api/v1/status?guard=1
     adds per-worker cache / gate / rate-limit telemetry.
 
 ## KG coverage (register keys only)

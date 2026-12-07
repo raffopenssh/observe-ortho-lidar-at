@@ -71,3 +71,5 @@ data/ne_pos_keep/
 data/backups/
 data/zenodo_verify/
 data/public_req.jsonl*
+data/body_cache/
+data/.public_recycle
