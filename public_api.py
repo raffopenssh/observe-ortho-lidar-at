@@ -29,6 +29,7 @@ import landscape_query as lq
 import mem_lru
 import public_docs as docs
 import service_guard as sg
+import req_log
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
 log = logging.getLogger('public_api')
@@ -140,6 +141,7 @@ def _common_headers(resp):
                     resp.headers.add('Vary', 'Accept-Encoding')
         except Exception:  # noqa: BLE001
             pass
+    g._rl_out = (resp.status_code, resp.content_length)
     return resp
 
 
@@ -148,6 +150,7 @@ def _preflight():
     if request.method == 'OPTIONS':
         return Response(status=204)
     g.t0 = time.time()
+    g._rl = req_log.begin(request, tiers.PRIVATE_PREFIX)   # memory attribution (req_log.py)
     sg.WATCHDOG.check()          # ≤ 1 RSS sample / 5 s / worker; sheds caches or recycles (service_guard)
     # whole-tier fairness (service_guard.ClientGuard): generous per-client rate +
     # in-flight cap.  /k is token-gated fleet traffic, on-box probes are exempt;
@@ -173,6 +176,7 @@ def _guard_leave(_exc):
     key = g.pop('_guard_key', None)
     if key is not None:
         sg.CLIENTS.leave(key)
+    req_log.end(g.pop('_rl', None), *g.pop('_rl_out', (500 if _exc is not None else None, None)))
 
 
 @app.errorhandler(sg.Overloaded)

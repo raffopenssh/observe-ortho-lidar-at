@@ -298,6 +298,7 @@ class MemoryWatchdog:
         self.last_rss_mb = 0.0
         self.sheds = 0
         self.recycling = False
+        self.hooks: list = []
         self._last_shed = 0.0
         self._shed_backoff = 30.0   # grows while shedding frees nothing
         self._above_soft = False    # last known state (for state-change logging)
@@ -315,6 +316,7 @@ class MemoryWatchdog:
             self.recycling = True
             log.error('memory watchdog: rss %.0f MB ≥ hard %.0f MB — recycling worker pid %d',
                       rss, self.hard_mb, os.getpid())
+            self._notify('hard', rss)
             try:
                 import mem_lru
                 mem_lru.clear_all()
@@ -348,11 +350,20 @@ class MemoryWatchdog:
                                 'nothing to shed; next check in %.0f s',
                                 rss, self.soft_mb, self._shed_backoff)
                 self._shed_backoff = min(self._shed_backoff * 2, 600.0)
+            self._notify('soft', rss, rss_mb())
             self._above_soft = True
         elif self._above_soft:
             self._above_soft = False
             self._shed_backoff = 30.0
             log.info('memory watchdog: rss %.0f MB back below soft %.0f MB', rss, self.soft_mb)
+
+    def _notify(self, kind: str, rss: float, after: float | None = None) -> None:
+        # req_log.on_watchdog: who was in flight when memory tripped
+        for fn in list(self.hooks):
+            try:
+                fn(kind, rss, after)
+            except Exception:  # noqa: BLE001
+                pass
 
     def stats(self) -> dict:
         return {'rss_mb': round(self.last_rss_mb or rss_mb()), 'soft_mb': self.soft_mb, 'hard_mb': self.hard_mb,
