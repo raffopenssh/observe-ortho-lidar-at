@@ -257,6 +257,15 @@ def _request_is_loopback() -> bool:
             return False
         if request.headers.get('X-Forwarded-For'):
             return False
+        # Hardening (private peers, 2026-12-25): anything the exe.dev edge
+        # delivered -- public proxy or an integration -- carries one of
+        # these; never treat it as local even if X-Forwarded-For were
+        # missing.  Deliberately NOT keyed on X-Forwarded-Host: the public
+        # relay sets that on its own loopback hop (public_segmentation) and
+        # _public_request() relies on that hop counting as loopback.
+        if request.headers.get('X-Exedev-Source-Vm') \
+                or request.headers.get('X-ExeDev-UserID'):
+            return False
         return True
     except Exception:
         return False
