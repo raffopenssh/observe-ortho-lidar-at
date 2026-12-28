@@ -365,7 +365,8 @@ def landscape():
                               want_trees=not inc or 'trees' in inc,
                               want_buildings=not inc or 'buildings' in inc,
                               want_landmarks='landmarks' in inc,
-                              tree_limit=int(request.args.get('tree_limit', 25)))
+                              tree_limit=int(request.args.get('tree_limit', 25)),
+                              include_high_risk=_flag_arg('include_high_risk', False))
     except Exception as e:  # noqa: BLE001
         log.exception('landscape %s', bb)
         return _err(str(e), 500)
@@ -397,7 +398,7 @@ def heightfield():
     return _json(payload, st, max_age=3600)
 
 
-TREES_REV = 'trees-c4'          # bump when the /trees/bbox body layout or QA rules change (part of the ETag)
+TREES_REV = 'trees-c5'          # bump when the /trees/bbox body layout or QA rules change (part of the ETag)
 TREES_USER_MAX_AGE = 300       # KGs with user-reported taxa or reader flags: revalidate (304, index-only) every 5 min
 TREES_MAX_AGE = 86400          # answers change only when a KG is reprocessed; ETag revalidation is index-only
 
@@ -434,7 +435,7 @@ def _trees_canon(bb, q: dict) -> str:
     return '|'.join(['%.6f,%.6f,%.6f,%.6f' % tuple(bb), q['kind'], q['fmt'], ','.join(q['fields'] or ()),
                      repr(float(q['min_h'])), '' if q['max_h'] is None else repr(float(q['max_h'])),
                      str(int(q['limit'])), str(int(q['realistic'])), ','.join(q['types'] or ()),
-                     str(int(q['notes'])), str(int(q['off_file']))])
+                     str(int(q['notes'])), str(int(q['off_file']))] + ([] if q['include_high_risk'] else ['nohigh']))
 
 
 def _trees_tag(bb, q: dict):
@@ -598,6 +599,7 @@ def trees_bbox():
     realistic = _flag_arg('realistic', True)
     notes = _flag_arg('notes', True)
     off_file = _flag_arg('off_file', True)      # 0 = exactly the apex set of the cell figures (no off-file apices)
+    hi_risk = _flag_arg('include_high_risk', True)     # 0 = without trees whose height is unreliable on cliffs
     import ne_trees
     fmt = (request.args.get('format') or 'json').strip().lower()
     if fmt not in ('json', 'geojson', 'columns'):
@@ -628,7 +630,7 @@ def trees_bbox():
     # all share one ETag and one cache entry.
     q = {'kind': kind, 'fmt': fmt, 'fields': fields if fmt == 'columns' else None, 'min_h': min_h, 'max_h': max_h,
          'limit': limit, 'realistic': realistic, 'types': tuple(sorted(types)) if types else None,
-         'notes': notes, 'off_file': off_file}
+         'notes': notes, 'off_file': off_file, 'include_high_risk': hi_risk}
     etag, st, urev, hrev, frev = _trees_tag(bb, q)
     cacheable = st['ready']
     # Ready → a day of freshness. Not ready (a KG of the bbox still pending) →
@@ -673,23 +675,25 @@ def trees_bbox():
                 return r
         if sg.is_local(request):
             return _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types, notes, off_file,
-                                  max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok)
+                                  max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok, hi_risk)
         ck = sg.client_key(request)
         with TREES_GATE.slot(ck, sg.CLIENTS.is_friend(ck)):
             return _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types, notes, off_file,
-                                  max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok)
+                                  max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok, hi_risk)
 
 
 def _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types, notes, off_file,
-                   max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok):
+                   max_limit, urev, etag, hdrs, gz_ok, pretty, disk_ok, hi_risk=True):
     import ne_trees
     try:
         if fmt == 'columns':
             t = ne_trees.columns_bbox(*bb, kind, fields=fields, min_height=min_h, max_height=max_h, limit=limit,
-                                      realistic=realistic, types=types, notes=notes, off_file=off_file)
+                                      realistic=realistic, types=types, notes=notes, off_file=off_file,
+                                      include_high_risk=hi_risk)
         else:
             t = lq.trees_bbox(*bb, min_height=min_h, max_height=max_h, limit=limit,
-                              realistic=realistic, kind=kind, types=types, notes=notes, off_file=off_file)
+                              realistic=realistic, kind=kind, types=types, notes=notes, off_file=off_file,
+                              include_high_risk=hi_risk)
     except ValueError as e:
         return _err(str(e), 400)
     except Exception as e:  # noqa: BLE001
@@ -718,6 +722,8 @@ def _trees_compute(bb, kind, fmt, fields, min_h, max_h, limit, realistic, types,
     meta = dict(docs.TREES_META if kind == 'trees' else docs.STRUCTURES_META, realistic=realistic,
                 min_height=t['min_height'], max_height=t['max_height'], limit=t['limit'],
                 max_limit=max_limit, chunks_scanned=t['chunks_scanned'], ms=t['ms'])
+    if not hi_risk:
+        meta['left_out_high_risk'] = t['left_out_high_risk']
     if fmt == 'columns':
         meta['columns_note'] = docs.TREES_COLUMNS_NOTE
         body = {'bbox': list(bb), 'objects': kind, 'format': 'columns', 'fields': t['fields'], 'order': t['order'],
@@ -770,7 +776,7 @@ def trees_stats():
     Per KG: ``vegetation.tree_apices`` on /api/v1/kg/<code>; any other area: the cells bins."""
     import tree_stats
     try:
-        st = tree_stats.national()
+        st = tree_stats.national(_flag_arg('include_high_risk', False))
     except Exception as e:  # noqa: BLE001
         return _err(str(e), 500)
     if st is None:
@@ -778,6 +784,16 @@ def trees_stats():
     etag = 'W/"ts-' + hashlib.md5(json.dumps(st, sort_keys=True).encode()).hexdigest()[:20] + '"'
     st['meta'] = _meta()
     return _json(st, max_age=3600, etag=etag)
+
+
+@app.route('/api/v1/trees/slope-risk')
+def trees_slope_risk():
+    """Rule + measured exceptions of the tree height risk, for consumers of bins / blocks / cell rows."""
+    import tree_slope
+    d = tree_slope.consumer()
+    etag = 'W/"sr-' + hashlib.md5(json.dumps(d, sort_keys=True).encode()).hexdigest()[:20] + '"'
+    d['meta'] = _meta()
+    return _json(d, max_age=3600, etag=etag)
 
 
 # === SECTION: tree stands (national res-10 index, tree_stands.py) ===
@@ -848,7 +864,8 @@ def trees_stands():
         min_height=_num(s, 'min_height') or 3, max_height=_num(s, 'max_height'), area=_stands_area(s),
         elev_min=_num(s, 'elev_min'), elev_max=_num(s, 'elev_max'), sort=str(s.get('sort') or 'density'),
         limit=_num(s, 'limit', int) or ts.DEFAULT_LIMIT, separation_m=_num(s, 'separation_m'),
-        min_trees=_num(s, 'min_trees', int), bands=_truthy(s.get('bands', '')), geometry=_truthy(s.get('boundary', ''))))
+        min_trees=_num(s, 'min_trees', int), bands=_truthy(s.get('bands', '')), geometry=_truthy(s.get('boundary', '')),
+        include_high_risk=_truthy(s.get('include_high_risk', ''))))
 
 
 @app.route('/api/v1/trees/summary', methods=['GET', 'POST'])
@@ -865,7 +882,7 @@ def trees_summary():
         else:
             areas = [dict(a, **_stands_area(a)) if isinstance(a, dict) else a for a in areas]
         return ts.summary(areas, top=_num(s, 'top', int) or 0, min_height=_num(s, 'min_height') or 3,
-                          sort=str(s.get('sort') or 'density'))
+                          sort=str(s.get('sort') or 'density'), include_high_risk=_truthy(s.get('include_high_risk', '')))
     return _stands_reply(run)
 
 
@@ -910,7 +927,8 @@ def trees_hexes():
         return _trees_hexes_national()
     return _stands_reply(lambda ts, s: ts.hexes(
         _stands_area(s), res=_num(s, 'res', int) or ts.RES, min_height=_num(s, 'min_height') or 3,
-        max_height=_num(s, 'max_height'), bands=_truthy(s.get('bands', ''))))
+        max_height=_num(s, 'max_height'), bands=_truthy(s.get('bands', '')),
+        include_high_risk=_truthy(s.get('include_high_risk', ''))))
 
 
 @app.route('/api/v1/landmarks/bbox')

@@ -6,6 +6,7 @@ source of truth) — never hand-edit credits here.
 from __future__ import annotations
 
 from kg_universe import KG_TOTAL as _KG_TOTAL
+import tree_slope as _ts
 import datetime as _dt
 
 import attributions as _attr
@@ -227,9 +228,10 @@ generation — revalidate on ETag and re-baseline from manifest_generation.
     n_cells / n_obs = children with a row / observed. Border cells deduplicated across products. Fields:
     n_cells n_obs verdict elev_mean slope_mean slope_p90 roughness tri tpi h_mean h_p90 h_max tree_h_max canopy
     ndvi_mean ndvi_amp dh_m dtm_m structures_cover cover[9] tree_n structures_n forest_loss_n bld_n bld_cells
-    bld_h_max bld_h_p50 bld_h_top bld_area_sum struct_h_max canopy_h_p90 canopy_h_p50 canopy_h_top tree_hh
+    bld_h_max bld_h_p50 bld_h_top bld_area_sum struct_h_max canopy_h_p90 canopy_h_p50 canopy_h_top canopy_h_top_ok tree_hh tree_hh_high
     (u16 × 12 = apices per 5 m height band summed over the children: band 0 = 3–5 m, k = 5k–5(k+1) m, 11 = 55 m+;
-    header.tree_hh_bands; sums to the exact tree_n) (u32 = count/
+    header.tree_hh_bands; sums to the exact tree_n; tree_hh_high = the part of it with an unreliable height, canopy_h_top_ok =
+    the top without it, see /docs/method) (u32 = count/
     area sums). No fields= → the whole table (pre-gzipped); fields= → a cached slice. Headers: ETag
     "n-r<res>-<gen>-<fields>", X-Cells-Gen (key your copy on it; rebuilt only when the corpus changed),
     X-Cells-Epoch, X-Cells-Built, Cache-Control max-age 86400. format=json (or meta=1) → build meta {gen, epoch,
@@ -281,10 +283,12 @@ STATS_TXT = """## Stats envelope — one flat JSON per spatial unit          #st
           the res-12 cell of its served position; exact stored heights, 0.25 m steps, all ≥ 3 m):
           trees.height_mean_m = Σ heights / trees_n, 1 decimal, half up · trees.tallest_m = tallest apex (0.25 m
           steps, null without trees) · trees_height_n.<lo>_<hi> = apices with lo ≤ h < hi m (55_up: h ≥ 55);
-          the 12 bands always sum to trees_n. Bands = tree_hh on /cells/national = bands on /trees/hexes.
+          trees_high_risk_n = apices whose height is unreliable on a cliff (h_risk high, /docs/method): they count in trees_n
+          and in the mean, not in tallest and bands: Σ bands + trees_high_risk_n = trees_n. &include_high_risk=1 puts them back
+          (Σ bands = trees_n). Bands = tree_hh − tree_hh_high on /cells/national = bands on /trees/hexes.
           &min_height= / &max_height= (m, both inclusive, exact heights): trees_n, mean, tallest and the bands then
-          count only apices inside the window (echoed as unit.tree_height_m [min, max|null]); nothing else moves.
-          With scale=: trees_n and the bands × scale (they still sum), mean and tallest unscaled.
+          count only apices inside the window, high-risk ones left out unless include_high_risk=1 (echoed as unit.tree_height_m [min, max|null]); nothing else moves.
+          With scale=: trees_n, trees_high_risk_n and the bands × scale (they still sum), mean and tallest unscaled.
   Which tree count is "the" count of a KG — one rule per endpoint (KG 63330 on 2026-11-23):
           /stats/unit?kg=            141,314  every res-12 cell stored in the KG's cell product (= every cell the KG
                                      has a share in), each cell WHOLE and unweighted — a border cell's trees count
@@ -373,7 +377,7 @@ what you expect, and send `looks_right` too: a confirmation is as useful as a co
   GET  /api/v1/flags?cell=<h3>                     res 12 exact; res 6–11 = everything inside that hexagon
   GET  /api/v1/flags?ids=a,b,…                     ≤ 512 res-12 ids       GET /api/v1/flags?lon=&lat=[&k=0..3]
   GET  /api/v1/flags?kg=63349                      everything flagged in a KG (cells and the KG itself)
-  GET  /api/v1/flags?source=auto-shift|auto-linear   a machine source is a selector of its own: what we changed at
+  GET  /api/v1/flags?source=auto-shift|auto-linear|auto-slope   a machine source is a selector of its own: what we changed at
                                                    read time, nationwide (auto-shift: one KG-level row per KG)
        filters layer=a,b  claim=a,b  status=open (default) | confirmed | rejected | fixed | stale | all
                since=<unix s | ISO>  limit≤2000  group=subject (default) | report (raw rows, newest first)
@@ -725,8 +729,32 @@ read; the published files stay as they are:
   - trees: the default /trees/bbox set drops roofs, masts and implausible apices; an apex in the overlap
     of two products is counted once; 0.35 M apices that fell outside the cells of their file were added
     back as system-added trees;
+  - heights on cliffs: a tree height is surface minus terrain at the crown top. Where a crown overhangs a cliff or
+    a gully, the terrain there is the foot of the rock and the height contains rock. Nothing is deleted or
+    corrected; every tree carries a class instead (next paragraph);
   - one product with mixed-up labels was reprocessed; 5 products with a missing layer were repaired
     (such a product carries the version suffix -partial until then).
+Tree height risk (rule {_ts.RULE_ID}). Three fields per tree on /api/v1/trees/bbox:
+  h_risk          low | medium | high; null = terrain unknown, not rated
+  h_up            conservative height in m, NOT the true height: it reads too low on ordinary slopes (typically 1-3 m)
+                  and must not replace height_m; null = not rated
+  h_risk_source   cell_slope | dtm_1m, how the class was found:
+  cell_slope (every tree): 90th percentile of the 5 m terrain slope in the tree's res-12 cell (cells field
+    slope_p90). high from {_ts.T_HIGH} deg, medium from {_ts.T_MED} deg, else low. h_up = height minus the median height error at that slope.
+  dtm_1m (trees >= 45 m on uncertain ground, slope_p90 {_ts.BAND[0]}-{_ts.BAND[1]} deg; optional check, not run nationally so far; it overrules cell_slope): 1 m terrain model
+    around the apex pixel. loss = highest terrain closer than 4 m minus terrain at the apex; range4 = highest minus lowest
+    terrain closer than 4 m; slope15 = slope of the plane fitted within 15 m; h_up = height minus loss.
+    high: loss > 8 m or range4 >= 14 m or slope15 >= 65 deg. medium: else loss > 5 m or slope15 >= 52 deg. low: else.
+  height_m stays the measured value and trees are never removed for this. Trees rated high count as trees, but by default they are
+  left out of tallest, height bands, at_least and of counts inside a height window (/trees/stats, /trees/stands, /trees/summary,
+  /trees/hexes, /stats/unit, /landscape); each answer says how many (left_out_high_risk; trees_high_risk_n on
+  /stats/unit) and include_high_risk=1 puts them back. /trees/bbox lists every tree; include_high_risk=0 leaves them out there.
+  Limits: the thresholds are a heuristic, not calibrated on trees measured on the ground. high means "do not trust
+  this height", not "no tall tree": a real tall tree on a cliff is rated high too. low is no accuracy statement.
+  Cells, bins and blocks: tree_h, tree_h_max and canopy_h_* keep every raw height. The class of all trees in a cell follows from the
+  slope_p90 the row already carries; /api/v1/trees/slope-risk gives the thresholds and the few measured trees that differ
+  (/api/v1/cells JSON has it as trees.h_risk, from cell_slope alone). Set a report (source auto-slope) right with POST /api/v1/flags.
+  Age is a different matter: a tree can be right for its flight year (als_year on each tree) and be gone today.
 What we do not have: field-measured ground truth. The classifier was trained on labels from the cadastre
 land-use map, OpenStreetMap and INVEKOS field parcels, and no accuracy figure per class is published.
 Stage: alpha. Report errors per cell, point or municipality with POST /api/v1/flags; reports are public.
@@ -779,12 +807,14 @@ Stable links: this section = /api/v1/docs/method (text), /#how-made (HTML).
 
 ## Trees, landmarks, buildings (points in a bbox)
 
-GET /api/v1/trees/stats                      how many trees: the national summary (≈2 KB gz, max-age 3600)
-    {{apices, height_bands[{{band, min_m, max_m, apices, share}}], at_least[{{min_height_m, apices}}],
+GET /api/v1/trees/stats[?include_high_risk=1]  how many trees: the national summary (≈2 KB gz, max-age 3600)
+    {{apices, left_out_high_risk, high_risk_at_least[12], height_bands[{{band, min_m, max_m, apices, share}}], at_least[{{min_height_m, apices}}],
      area_km2, apices_per_ha, forest_cover_km2, by_elevation[{{elev_min_m, elev_max_m, area_km2, apices,
      apices_per_ha, share_ge_30m, height_mean_m_approx}}], by_state[{{state_code, state_name, kgs, apices}}],
      accounting{{stored_raw, border_duplicates, hidden_by_realistic_filter, added_trees}}, tree_segments,
      gen, built_at, definitions}}
+    height_bands / at_least / the height columns of by_elevation leave out the left_out_high_risk trees whose height is
+    unreliable on cliffs (h_risk high, /docs/method); apices counts them.
     apices = realistic apices h ≥ 3 m = exactly what /trees/bbox returns by default, every apex counted
     once (border cells deduplicated). A summary of /api/v1/cells/national (tree_n / tree_hh), same gen —
     nothing stored twice. For any other area use the same columns: res-8/9 rows of /cells/national, or
@@ -802,6 +832,9 @@ GET|POST /api/v1/trees/hexes                 tree columns per H3 hexagon (res 5.
     each apex once, exact heights) — band totals equal /api/v1/trees/stats apex for apex, same `gen`;
     rebuilt with it (daily when the corpus moved); ETag changes with `gen`. Answers in 5–150 ms, max-age 3600.
     Heights: band edges 3, 5, 10, 15 … 55 m (the tree_hh bands); min_height / max_height snap down to an edge.
+    Heights that are unreliable on cliffs (h_risk high, /docs/method) are left out of min_height / max_height windows, bands, at_least
+    and tallest_m (null when nothing else is there); left_out_high_risk says how many, include_high_risk=1 puts them back. trees_all, density
+    and mean height keep every tree.
     AREA (all three endpoints, AND-combined; none = Austria). Query args or the same keys in a POST JSON body:
       h3=<cell>,<cell>…   H3 cells of ANY resolution, mixed / compacted sets welcome (≤ 20,000). Res ≤ 10:
                           exact hierarchy roll-up (two binary searches per cell — the fast path; use it when
@@ -811,7 +844,7 @@ GET|POST /api/v1/trees/hexes                 tree columns per H3 hexagon (res 5.
       bbox=w,s,e,n · kg=<5-digit code> · state=<1..9>   (kg/state = the KG whose product serves the hexagon)
     /trees/stands?[min_height=40][&max_height=…][&sort=density|count|tallest|mean_height|share][&limit=20 ≤500]
                  [&separation_m=262][&elev_min=…][&elev_max=…][&min_trees=…][&bands=1][&boundary=1] + AREA
-      {{min_height_m, max_height_m, sort, separation_m, matched{{hexes, trees, area_ha}}, count, gen, built_at,
+      {{min_height_m, max_height_m, sort, separation_m, matched{{hexes, trees, area_ha, left_out_high_risk}}, count, gen, built_at,
        stands[{{rank, h3, lat, lon, trees, per_ha, trees_all, tallest_m, mean_height_m, elev_m, area_ha, kg,
                kg_name, gemeinde, state, ring{{trees, per_ha, tallest_m}}, bands?[12], boundary?}}]}}
       trees = apices in the height window, trees_all = all apices ≥ 3 m; share = trees / trees_all
@@ -821,13 +854,13 @@ GET|POST /api/v1/trees/hexes                 tree columns per H3 hexagon (res 5.
       Drill down: /api/v1/trees/bbox or /api/v1/cells with the stand's h3 / lat, lon.
     /trees/summary?[top=0 ≤50][&min_height=3][&sort=…] + AREA      one area
     POST /trees/summary {{"areas":[{{"id":…, "h3":[…] | "geometry":{{…}} | "bbox":[…] | "kg":… | "state":…}}, … ≤500], "top":3, "min_height":30}}
-      {{edges_m, areas[{{id, hexes, stocked_ha, trees, per_stocked_ha, at_least[12], bands[12], mean_height_m,
+      {{edges_m, areas[{{id, hexes, stocked_ha, trees, per_stocked_ha, at_least[12], bands[12], left_out_high_risk, high_risk_at_least[12], mean_height_m,
         tallest{{h3, lat, lon, tallest_m, kg, kg_name}}, elev_m{{min, mean, max}}, top_stands?[…]}}]}}
       stocked_ha = area of the hexagons holding trees (not the area of your polygon). at_least[b] = apices
       ≥ edges_m[b]. An empty area answers {{hexes: 0, trees: 0}}. ~1 ms per H3 cell set, ~10 ms per polygon.
     /trees/hexes?[res=10][&min_height=3][&max_height=…][&bands=1] + AREA   (≤ 20,000 hexagons per call)
       {{hex_res, count, trees, columns{{h3[], trees[], trees_all[], tallest_m[], mean_height_m[], elev_m[],
-        stocked_ha[] (res < 10), bands[][12]?}}}}   sorted by H3 id; res 5..9 = exact roll-up of the res-10 rows.
+        stocked_ha[] (res < 10), high_risk[], bands[][12]?}}}}   sorted by H3 id; res 5..9 = exact roll-up of the res-10 rows.
     /trees/hexes?res=9&format=bin      ALL of Austria in one body (no area, no cap; ~770 k rows, 12 MB gzip):
       NEX1 exactly like /cells/national — "NEX1" · u32 header length · JSON header · columns back to back:
         id       u64  delta-coded (header.ids = "delta_u64": cumulative sum → ascending res-9 ids)
@@ -835,24 +868,28 @@ GET|POST /api/v1/trees/hexes                 tree columns per H3 hexagon (res 5.
         tallest  u8   × 0.25 m (the stored apex step — equals trees.tallest_m of /stats/unit?h3=<id>)
         h_sum    u32  × 0.25 m, Σ of the exact apex heights → mean_m = h_sum × 0.25 / trees (exact; round to
                       1 decimal half up = trees.height_mean_m)
-        bands    u16 × 12  apices per band, header.bands = ["3_5", … "55_up"], sum = trees
+        bands    u16 × 12  apices per band, header.bands = ["3_5", … "55_up"], sum + high_risk = trees
+        high_risk    u16  apices whose height is unreliable on a cliff: in trees and h_sum, not in bands / tallest
+        tallest_all  u8   × 0.25 m, tallest with them (tallest = 0: the hexagon holds only such trees)
       header: {{kind:"tree_hexes", res, n, gen, built_at, columns[{{name, dtype, bytes, scale?, shape?}}], edges_m,
-      bands, trees_total, h_sum_total, bands_saturated}}. ETag + X-Stands-Gen (= X-Cells-Gen of /cells/national
-      of the same build: bands == tree_hh there, row for row); If-None-Match → 304; rebuilt once a day.
+      bands, trees_total, h_sum_total, high_risk_total, bands_saturated}}. ETag + X-Stands-Gen (= X-Cells-Gen of /cells/national
+      of the same build: bands == tree_hh − tree_hh_high there, row for row); If-None-Match → 304; rebuilt once a day.
       res=10 is not offered as one body (55 MB) — use the JSON form per area.
 
-GET /api/v1/trees/bbox?bbox=…[&min_height=3][&max_height=…][&limit=2000][&realistic=1][&objects=trees|structures][&types=…][&format=json|geojson|columns][&fields=…]
+GET /api/v1/trees/bbox?bbox=…[&min_height=3][&max_height=…][&limit=2000][&realistic=1][&include_high_risk=1][&objects=trees|structures][&types=…][&format=json|geojson|columns][&fields=…]
     Tree apices, tallest first, from the NE cells corpus (EVERY apex h ≥ 3 m — a full inventory,
     meta.complete=true; ≤ limit, truncated:true when more exist). min_height / max_height form a
     half-open window min_height <= h < max_height, so adjacent bands (3–8, 8–14 …) partition the
     apices without overlap; meta echoes min_height, max_height, limit, max_limit.
     format=json (default): rows {{lon, lat, height_m, crown_d_m, crown_m2, species, vitality,
-      ndsm_only, confidence, cell, kg_code}}; limit default 2000, max 20000 (400 above that).
+      ndsm_only, confidence, cell, kg_code, h_up, h_risk, h_risk_source, als_year}}; h_risk low|medium|high = can height_m be
+      trusted on this terrain, h_up = conservative height (not the true one), als_year = flight year behind the height, null =
+      unknown (all three: /api/v1/docs/method). include_high_risk=0 leaves the high ones out (left_out_high_risk). limit default 2000, max 20000 (400 above that).
     format=columns (bulk, ~6 B/apex gzipped): parallel arrays under "columns", same order
       (height_desc) → {{bbox, objects, format:"columns", fields:[…], order:"height_desc",
       columns:{{lon:[…], lat:[…], h_m:[…], crown_m2:[…]}}, count, truncated, dropped_qa, kgs, ready, meta}}.
       Default fields lon,lat,h_m,crown_m2 (structures: lon,lat,h_m,type). fields= picks from
-      lon,lat,h_m,crown_m2,species,vitality,ndsm_only,cell,kg_code,x,y,taxon,h_user_m,dbh_cm (structures: lon,lat,h_m,type,
+      lon,lat,h_m,crown_m2,species,vitality,ndsm_only,cell,kg_code,x,y,h_up,h_risk,h_risk_source,als_year,taxon,h_user_m,dbh_cm (structures: lon,lat,h_m,type,
       h_robust_m,area_m2,confidence,dh_m,cell,kg_code,x,y). lon/lat rounded to 1e-6° (≈ 0.1 m —
       the source is metre-snapped), h_m 0.25 m steps, crown_m2 0.1 m², x/y = EPSG:3035 integer
       metres, ndsm_only 0/1, cell = H3 r12 hex. limit default = max = 100000 (a whole 0.025° tile
@@ -1179,7 +1216,8 @@ consistency, registration against neighbours). After the national run we compare
 source; every finding is kept in one ledger per product, tile and fault class. Known faults are corrected
 when the data is read: positions that sat 5 m off in some upgraded products are moved back, stale terrain
 tiles are rebuilt from the source, straight chains of false "trees" along power lines and fences are hidden,
-and a tree in the overlap of two products is counted once. There is no field-measured ground truth (training labels came
+and a tree in the overlap of two products is counted once. On cliffs and very steep slopes a tree height can contain rock: such trees are marked
+(<code>h_risk: high</code>), not deleted, and left out of maximum heights and height bands. There is no field-measured ground truth (training labels came
 from the cadastre land-use map, OpenStreetMap and INVEKOS field parcels) and no published accuracy per class
 yet; this is an alpha. Errors can be reported per cell or point
 (<code>POST /api/v1/flags</code>), and the reports are public. Figures and the rules for using the height
@@ -1315,7 +1353,9 @@ def trees_txt(ts: dict | None) -> str:
             f'    understorey stems are not seen by ALS).\n'
             '      height m ' + ''.join(n.rjust(x) for n, x in zip(names, w)) + '\n'
             '      million  ' + ''.join(v.rjust(x) for v, x in zip(vals, w)) + '\n'
-            '      ' + ' · '.join(al))
+            '      ' + ' · '.join(al)
+            + (f'\n      without {ts["left_out_high_risk"]:,} apices whose height is unreliable on cliffs (h_risk high, /docs/method)'
+               if ts.get('left_out_high_risk') else ''))
 
 
 def _fmt_n(n) -> str:

@@ -9,6 +9,7 @@ The detectors stay the source of truth; this module only *joins* them (docs/qc-l
     label_mix.py        data/austria_processor/label_mix.json restored-checkpoint label-id collision
     product_repair.py   data/austria_processor/product_repair.json   cache-fillable layer gaps (-partial)
     ne_linear.py        data/linear_noise.sqlite              straight chains of noise apices (hidden)
+    tree_slope.py       data/tree_slope.sqlite                tree heights that contain rock (cliffs, steep slopes; marked)
 
 One row per (product code, processing tile | whole product, fault class).  WHO is a product:
 
@@ -19,7 +20,7 @@ One row per (product code, processing tile | whole product, fault class).  WHO i
     sweep    '63308-sw1'        sliver_sweep unit: add-on product of the parent (clipped grid, fresh,
                                 no _json / _full_gpkg), merged into data/ne/<parent>.h3b
 
-KG-keyed detectors (ne_pos_fix, rebin_added, ne_linear, label_mix on a merged .h3b) see the *parent*;
+KG-keyed detectors (ne_pos_fix, rebin_added, ne_linear, tree_slope, label_mix on a merged .h3b) see the *parent*;
 product-keyed ones (grid25_*, product_repair) the product code.  Tiles are therefore identified by their
 EPSG:3035 envelope (the same rounding as ``ne_pos_fix.kg_tiles``) and joined across detectors on it.
 
@@ -56,7 +57,7 @@ HERE = Path(__file__).resolve().parent
 DATA = HERE / 'data'
 DB_PATH = Path(os.environ.get('QC_LEDGER_DB', str(DATA / 'qc_ledger.sqlite')))
 SUMMARY_PATH = Path(os.environ.get('QC_LEDGER_SUMMARY', str(DATA / 'qc_ledger.json')))
-VERSION = 2
+VERSION = 3
 SIDECAR_COMMIT_DATE = '2026-05-29'      # dd08d74 (2026-05-28): raster sidecars; v1 GPKGs before it re-read every tile
 ALIGN_COMMIT = 'eead178'                # _align_tdata_to_tile: no new shifted rasters
 
@@ -74,6 +75,7 @@ FAULTS = {
     'label_mix':       ('label_mix', False, 'restored tile kept the label ids of the first run'),
     'layer_gap':       ('product_repair', False, 'cache-fillable layer missing (-partial)'),
     'linear_noise':    ('ne_linear', False, 'straight chains of noise apices'),
+    'height_slope':    ('tree_slope', False, 'apex heights that contain rock: DTM under the apex is the cliff foot'),
     'dsm_void':        ('dsm_void', False, 'BEV DSM == DTM on sloping ground: no canopy, no trees (upstream; water excluded)'),
     'regenerated':     ('qc_generation', False, 'new product generation ingested: fixes of the old one retired, new quality documented'),
 }
@@ -113,7 +115,7 @@ class Sources:
         'pos': DATA / 'ne_pos_fix.json', 'g25': DATA / 'grid25_patches' / 'index.json',
         'reg': DATA / 'grid25_registration.json', 'rebin': DATA / 'rebin_added.sqlite',
         'label_mix': AP / 'label_mix.json', 'repair': AP / 'product_repair.json',
-        'linear': DATA / 'linear_noise.sqlite', 'dsm_void': DATA / 'dsm_void.sqlite', 'manifest': AP / 'zenodo_manifest.json',
+        'linear': DATA / 'linear_noise.sqlite', 'slope': DATA / 'tree_slope.sqlite', 'dsm_void': DATA / 'dsm_void.sqlite', 'manifest': AP / 'zenodo_manifest.json',
         'origin': AP / 'product_origin.json', 'store': DATA / 'kg_v2_store.db',
         'gen': DATA / 'qc_generations.sqlite', 'reprocess': AP / 'qc_reprocess.json',
     }
@@ -203,6 +205,17 @@ class Sources:
             if c is None:
                 return []
             r = [dict(x) for x in c.execute('SELECT kg, n_apex, n_flag, n_runs, ts FROM kg WHERE n_runs > 0')]
+            c.close()
+            return r
+        except Exception:  # noqa: BLE001
+            return []
+
+    def slope(self) -> list:
+        try:
+            c = self._ro('slope')
+            if c is None:
+                return []
+            r = [dict(x) for x in c.execute('SELECT kg, rule, metric, dataset, min_h, n, n_medium, n_high, n_measured, n_open, h_max, h_max_ok, mb, ts FROM kg')]
             c.close()
             return r
         except Exception:  # noqa: BLE001
@@ -669,6 +682,13 @@ def collect(src: Sources) -> dict:
     for r in ln:
         add(str(r['kg']).zfill(5), -1, 'linear_noise', 'runs', 'handled', 'hidden',
             {'runs': r['n_runs'], 'apices_hidden': r['n_flag'], 'apices': r['n_apex']})
+    # tree_slope (KG-keyed): high = heights marked and kept out of max / bands; clear = nothing high
+    sl = src.slope() if hasattr(src, 'slope') else []
+    inputs['tree_slope'] = {'kgs': len(sl)}
+    for r in sl:
+        add(str(r['kg']).zfill(5), -1, 'height_slope', 'high' if r['n_high'] else 'ok',
+            'handled' if r['n_high'] else 'clear', 'marked' if r['n_high'] else 'none',
+            {k: r[k] for k in ('rule', 'metric', 'dataset', 'min_h', 'n', 'n_medium', 'n_high', 'n_measured', 'n_open', 'h_max', 'h_max_ok', 'ts') if r.get(k) is not None})
     # 5 ── dsm_void (KG-keyed): the source has no surface model there — open until BEV heals it
     #      (dsm_void rereads only on a new ALS generation and enrols the products itself), then 'healed' = on the reprocess list
     dv = src.dsm_void() if hasattr(src, 'dsm_void') else []
@@ -897,7 +917,7 @@ def _ro(db_path=None):
 
 _SHORT = {'pos_shift': 'pos', 'pos_sweep_unit': 'pos_sweep', 'apex_frame_pair': 'apex_pair', 'apex_unserved': 'apex_added',
           'apex_invariant': 'apex_inv', 'grid25_stale': 'g25_stale', 'grid25_edge': 'g25_edge', 'grid25_shift': 'g25_shift',
-          'grid25_mixed': 'g25_mixed', 'label_mix': 'label_mix', 'layer_gap': 'layer_gap', 'linear_noise': 'linear', 'dsm_void': 'dsm_void',
+          'grid25_mixed': 'g25_mixed', 'label_mix': 'label_mix', 'layer_gap': 'layer_gap', 'linear_noise': 'linear', 'height_slope': 'slope', 'dsm_void': 'dsm_void',
           'regenerated': 'regen'}
 
 

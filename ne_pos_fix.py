@@ -1452,7 +1452,8 @@ def _migrate_stores(kg, off, db=None, stored: bool = True, sel=None) -> dict:
                 return float(lo2), float(la2)
             did = {(k, v): i for i, k, v in c.execute("SELECT id, kind, val FROM dict WHERE kind IN ('layer', 'claim', 'source')")}
             lay = [i for (k, v), i in did.items() if k == 'layer' and v == 'trees']
-            skip_claim = did.get(('claim', 'missing'), -1); auto = did.get(('source', 'auto-linear'), -1)
+            skip_claim = did.get(('claim', 'missing'), -1)
+            auto = [did.get(('source', s), -1) for s in ('auto-linear', 'auto-slope')]     # their own job re-files them
             # a flag belongs to this KG's move when it names one of ITS stored apices — never by the row's
             # `kg` (= KG of the cell; KG rectangles overlap, the apex may be served by the neighbour's file)
             ap = _raw_apices(kg) if lay else None
@@ -1467,8 +1468,8 @@ def _migrate_stores(kg, off, db=None, stored: bool = True, sel=None) -> dict:
                 have = set(zip(ax.tolist(), ay.tolist()))
                 w, s_ = inv.transform(float(ax.min()) - 30, float(ay.min()) - 30); e_, n_ = inv.transform(float(ax.max()) + 30, float(ay.max()) + 30)
                 rows = c.execute('SELECT id, skey, lon_e6, lat_e6, expected, layer, claim FROM report WHERE lat_e6 BETWEEN ? AND ? '
-                                 'AND lon_e6 BETWEEN ? AND ? AND (source IS NULL OR source != ?)',
-                                 (int(s_ * 1e6) - 500, int(n_ * 1e6) + 500, int(w * 1e6) - 500, int(e_ * 1e6) + 500, auto)).fetchall()
+                                 'AND lon_e6 BETWEEN ? AND ? AND (source IS NULL OR source NOT IN (?, ?))',
+                                 (int(s_ * 1e6) - 500, int(n_ * 1e6) + 500, int(w * 1e6) - 500, int(e_ * 1e6) + 500, *auto)).fetchall()
             for rid, skey, lo, la, exp, layer, claim in rows:
                 if layer not in lay or claim == skip_claim:
                     continue

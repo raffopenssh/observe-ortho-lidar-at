@@ -360,7 +360,7 @@ def _is_flagged(pts: set, lon, lat) -> bool:
 # trees / landmarks / buildings in bbox
 # --------------------------------------------------------------------------
 def trees_bbox(w, s, e, n, min_height=0.0, limit=2000, kg_rows=None, realistic=True,
-               kind='trees', types=None, max_height=None, notes=True, off_file=True) -> dict:
+               kind='trees', types=None, max_height=None, notes=True, off_file=True, include_high_risk=True) -> dict:
     """Tree apices (or ``kind='structures'``) in a bbox, tallest first, read
     straight from the NE cells corpus via :mod:`ne_trees` (the legacy
     ``kg_trees`` table is empty since the Kataster purge).  ``realistic``
@@ -369,10 +369,10 @@ def trees_bbox(w, s, e, n, min_height=0.0, limit=2000, kg_rows=None, realistic=T
     import ne_trees
     r = ne_trees.points_bbox(w, s, e, n, kind, min_height=float(min_height),
                              limit=limit, realistic=realistic, types=types, max_height=max_height, notes=notes,
-                             off_file=off_file)
+                             off_file=off_file, include_high_risk=include_high_risk)
     key = 'trees' if kind == 'trees' else 'structures'
     return {**{k: r[k] for k in ('added', 'reported', 'merged') if r.get(k)},
-            'trees': r[key], 'kgs': r['kgs'], 'dropped_qa': r['dropped_qa'], 'truncated': r['truncated'],
+            'trees': r[key], 'kgs': r['kgs'], 'left_out_high_risk': r['left_out_high_risk'], 'dropped_qa': r['dropped_qa'], 'truncated': r['truncated'],
             'min_height': r['min_height'], 'max_height': r['max_height'], 'limit': r['limit'],
             'ready': r['ready'], 'pending_kgs': r['pending_kgs'], 'not_processed': r['not_processed'],
             'realistic': r['realistic'], 'chunks_scanned': r['chunks_scanned'], 'ms': r['ms'], 'kind': kind}
@@ -434,7 +434,7 @@ def buildings_bbox(w, s, e, n, limit=3000, kg_rows=None) -> dict:
 # the bbox primitive
 # --------------------------------------------------------------------------
 def landscape_bbox(w, s, e, n, *, want_trees=True, want_buildings=True,
-                   want_landmarks=False, tree_limit=25) -> dict:
+                   want_landmarks=False, tree_limit=25, include_high_risk=False) -> dict:
     kg_rows = kgs_in_bbox(w, s, e, n, processed_only=False)
     processed = [k for k in kg_rows if k['processed']]
     kgs_out = []
@@ -628,16 +628,17 @@ def landscape_bbox(w, s, e, n, *, want_trees=True, want_buildings=True,
 
     # ---- trees / buildings / landmarks ------------------------------
     if want_trees:
-        t = trees_bbox(w, s, e, n, limit=max(1, min(int(tree_limit), 200)), kg_rows=processed)
+        t = trees_bbox(w, s, e, n, limit=max(1, min(int(tree_limit), 200)), kg_rows=processed, include_high_risk=include_high_risk)
         hs = [x['height_m'] for x in t['trees'] if x['height_m'] is not None]
         out['trees'] = {
             'count_sampled': len(t['trees']), 'truncated': t['truncated'],
             'height_max_m': max(hs) if hs else None,
             'height_mean_m': r(sum(hs) / len(hs), 1) if hs else None,
             'tallest': [{k: v for k, v in x.items() if k != 'kg_code'} for x in t['trees'][:10]],
-            'dropped_qa': t['dropped_qa'],
+            'dropped_qa': t['dropped_qa'], 'left_out_high_risk': t['left_out_high_risk'],
             'note': 'tallest apices from the NE cells corpus (every apex h ≥ 3 m); '
-                    'realistic set: saturated / spike-like (mast, turbine) / flagged apices removed',
+                    'realistic set: saturated / spike-like (mast, turbine) / flagged apices removed; heights that '
+                    'are unreliable on cliffs (h_risk high) left out unless include_high_risk=1',
         }
     if want_buildings:
         b = buildings_bbox(w, s, e, n, limit=200, kg_rows=processed)

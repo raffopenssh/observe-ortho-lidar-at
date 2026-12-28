@@ -34,13 +34,14 @@ from flask import Blueprint, Response, request
 import als_years
 import cells_api as ca
 import ne_h3
+import tree_slope
 
 log = logging.getLogger('stats_unit')
 stats_bp = Blueprint('stats_unit', __name__)
 
 SCHEMA = 'stats-envelope/1'
 SERVICE = 'srtm-lidar-at'
-ALGO = 'su2'                       # bump → every cached accumulator is recomputed
+ALGO = 'su3'                       # bump → every cached accumulator is recomputed
 MAX_KG = 50
 MAX_BBOX_SPAN = 0.1
 H3_MIN_RES, H3_MAX_RES = 5, 12
@@ -83,7 +84,7 @@ def _acc_empty() -> dict:
             'elmin': None, 'elmax': None, 'el_s': 0.0, 'el_n': 0, 'sl_s': 0.0, 'sl_n': 0,
             'p90_s': 0.0, 'p90_n': 0, 'hm_s': 0.0, 'hm_n': 0, 'hmax': None, 'can_s': 0.0, 'can_n': 0,
             'nd_s': 0.0, 'nd_n': 0, 'hl': 0, 'dh_s': 0.0, 'dh_n': 0, 'sc_s': 0.0, 'sc_n': 0,
-            'area_m2': 0.0, 'als_new': {}, 'als_old': {}, 'kgs': [], 'epoch': None, 'src': None, 'th': []}
+            'area_m2': 0.0, 'als_new': {}, 'als_old': {}, 'kgs': [], 'epoch': None, 'src': None, 'th': [], 'thh': []}
 
 
 # --- tree heights: one exact histogram per accumulator ------------------------
@@ -117,20 +118,31 @@ def tree_window(min_h, max_h) -> tuple[int, int] | None:
     return lo, hi
 
 
-def tree_figures(th: list, win: tuple[int, int] | None = None) -> OrderedDict:
+def _win_of(tw) -> tuple:
+    """(window | None, include_high_risk) of the ``tree_win`` that travels through the unit functions."""
+    return (None, False) if tw is None else ((tw[0], tw[1]) if tw[0] is not None else None, len(tw) > 2 and tw[2])
+
+
+def tree_figures(th: list, win: tuple[int, int] | None = None, thh: list | None = None, risky: bool = False) -> OrderedDict:
     """trees_n · trees.height_mean_m (0.1, half up on the exact sum) · trees.tallest_m (0.25 steps)
     · trees_height_n.<band> — over the apices inside ``win`` (inclusive, exact heights)."""
     h = np.zeros(256, np.int64); h[:len(th)] = th
+    x = np.zeros(256, np.int64); x[:len(thh or [])] = thh or []       # heights unreliable on cliffs (tree_slope high)
     if win is not None:
-        lo, hi = win
-        h[:lo] = 0; h[hi + 1:] = 0
+        lo, hi = win[0], win[1]
+        h[:lo] = 0; h[hi + 1:] = 0; x[:lo] = 0; x[hi + 1:] = 0
+        if not risky:                         # a height selection leaves them out; without one they stay trees
+            h = h - x
     n = int(h.sum())
     q = np.arange(256, dtype=np.int64)
     s = int((h * q).sum())                                   # Σ heights in 0.25 m units, exact
     f = OrderedDict()
     f['trees_n'] = n
     f['trees.height_mean_m'] = ((s * 10 * 2 + TREE_Q * n) // (2 * TREE_Q * n)) / 10 if n else None
-    f['trees.tallest_m'] = float(np.flatnonzero(h)[-1]) / TREE_Q if n else None
+    if win is None and not risky:
+        h = h - x
+    f['trees.tallest_m'] = float(np.flatnonzero(h)[-1]) / TREE_Q if h.any() else None
+    f['trees_high_risk_n'] = int(x.sum())         # left out of tallest / bands (and of a height window) unless include_high_risk=1
     band = np.where(q < 5 * TREE_Q, 0, np.clip(q // (5 * TREE_Q), 1, len(TREE_EDGES) - 1))
     for k, c in zip(TREE_BAND_KEYS, np.bincount(band, weights=h, minlength=len(TREE_EDGES)).astype(np.int64).tolist()):
         f[f'trees_height_n.{k}'] = int(c)
@@ -152,7 +164,8 @@ def _acc_from_table(t: ca.Table, hdrs: dict, trees: bool = True) -> dict:
     a['obs'] = int(((o['hm'] != 255) | (o['cover'].sum(axis=1) > 0)).sum())
     a['trees'] = int(o['tn'].sum()); a['bld'] = int(o['sn'].sum())
     if trees:
-        a['th'] = _th_list(_th_of_words(t.gather_trees()[1]))
+        ci, words = t.gather_trees()
+        a['th'] = _th_list(_th_of_words(words)); a['thh'] = _th_list(_th_of_words(words[tree_slope.high_table(t, ci, words)]))
     a['cov'] = [round(float(x), 3) for x in cov.sum(axis=0)]
     a['cons'] = np.bincount(np.minimum(o['vd'], 6), minlength=7).astype(int).tolist()
 
@@ -203,7 +216,7 @@ def _acc_merge(parts: list[dict]) -> dict:
             a[k] += p[k]
         a['cov'] = [x + y for x, y in zip(a['cov'], p['cov'])]
         a['cons'] = [x + y for x, y in zip(a['cons'], p['cons'])]
-        a['th'] = _th_add(a['th'], p.get('th') or [])
+        a['th'] = _th_add(a['th'], p.get('th') or []); a['thh'] = _th_add(a['thh'], p.get('thh') or [])
         for k, fn in (('elmin', min), ('elmax', max), ('hmax', max)):
             if p[k] is not None:
                 a[k] = p[k] if a[k] is None else fn(a[k], p[k])
@@ -228,7 +241,7 @@ def kg_trees_owned(kg: str, wait_s: float = 3.0) -> int | None:
 
 
 def _figures(a: dict, *, cells_total: int, area_ha_total: float | None, ha_override: dict | None = None,
-             tree_win: tuple[int, int] | None = None) -> dict:
+             tree_win: tuple | None = None) -> dict:
     """Accumulator → flat dotted figures (scalar values only)."""
     kn = a['kn']
     cell_ha = (a['area_m2'] / kn / 1e4) if kn else 0.0
@@ -236,8 +249,9 @@ def _figures(a: dict, *, cells_total: int, area_ha_total: float | None, ha_overr
     f['cells_n'] = int(cells_total)
     f['area_ha'] = round(area_ha_total if area_ha_total is not None else a['area_m2'] / 1e4, 2)
     f['cells_observed_n'] = int(a['obs'])
-    f.update(tree_figures(a.get('th') or [], tree_win))
-    if a.get('trees_own') is not None and tree_win is None:
+    win, risky = _win_of(tree_win)
+    f.update(tree_figures(a.get('th') or [], win, a.get('thh'), risky))
+    if a.get('trees_own') is not None and win is None:
         f['trees_owned_n'] = int(a['trees_own'])
     f['structures_n'] = int(a['bld'])
     f['structures.cover_pct'] = round(100.0 * a['sc_s'] / a['sc_n'], 2) if a['sc_n'] else None
@@ -342,7 +356,7 @@ def _fingerprint_bbox(w, s, e, n) -> tuple[str, list[str], list[str]]:
         f = fs.get(k)
         (on if f else miss).append(k)
     parts = [f"{k}:{int(float(fs[k].get('mtime') or 0))}:{int(fs[k].get('partial') or 0)}" for k in on]
-    fp = hashlib.sha256((ALGO + ca._green_fix.FIX_ID + '|' + ','.join(parts) + '|m' + str(len(miss)) + ca._tree_qa.kgs_tok(on) + ca._tree_qa.THX_ID).encode()).hexdigest()[:16]
+    fp = hashlib.sha256((ALGO + ca._green_fix.FIX_ID + '|' + ','.join(parts) + '|m' + str(len(miss)) + ca._tree_qa.kgs_tok(on) + ca._tree_qa.THX_ID + tree_slope.state_token(on)).encode()).hexdigest()[:16]
     return fp, on, miss
 
 
@@ -452,7 +466,7 @@ def _kg_acc_compute(kg: str) -> dict:
 
 def _kg_acc(kg: str, wait_s: float) -> tuple[dict, float] | None:
     f = ca._files().get(kg)
-    fp = hashlib.sha256(f"{ALGO}{ca._green_fix.FIX_ID}|{kg}:{int(float(f.get('mtime') or 0))}{ca._tree_qa.kg_tok(kg)}{ca._tree_qa.THX_ID}".encode()).hexdigest()[:16]
+    fp = hashlib.sha256(f"{ALGO}{ca._green_fix.FIX_ID}|{kg}:{int(float(f.get('mtime') or 0))}{ca._tree_qa.kg_tok(kg)}{ca._tree_qa.THX_ID}{tree_slope.state_token([kg])}".encode()).hexdigest()[:16]
     bb = ca._kg_bbox(kg)
     if bb:                      # trees_owned_n depends on the neighbour products sharing border cells
         fp = hashlib.sha256((fp + _fingerprint_bbox(*bb)[0]).encode()).hexdigest()[:16]
@@ -492,7 +506,7 @@ def _envelope(unit: dict, acc: dict | None, ts: float | None, *, cells_total: in
     if notes:
         cov['note'] = '; '.join(notes)
     unit = dict(unit); unit['res'] = ca.RES; unit['cells_n'] = int(cells_total); unit['area_ha'] = fig['area_ha']
-    if tree_win is not None:                # echo of min_height= / max_height= as applied (inclusive, 0.25 m steps)
+    if _win_of(tree_win)[0] is not None:    # echo of min_height= / max_height= as applied (inclusive, 0.25 m steps)
         unit['tree_height_m'] = [tree_win[0] / TREE_Q, tree_win[1] / TREE_Q if tree_win[1] < 255 else None]
     if acc.get('kgs'):
         unit['kgs'] = acc['kgs']
@@ -660,11 +674,11 @@ class _R10Ref:
         self.r10 = r10; self.cells = cells; self.kg = kg; self.row = row
 
 
-def _trees_served(ids: np.ndarray, src_chunk: np.ndarray, refs: list, hdrs: dict) -> tuple[int, np.ndarray]:
-    """(trees_n, th[256]) of the selected cells from their chunks AS SERVED.  The raw NEO1 rows the
+def _trees_served(ids: np.ndarray, src_chunk: np.ndarray, refs: list, hdrs: dict) -> tuple:
+    """(trees_n, th[256], thh[256] = the high-risk part) of the selected cells from their chunks AS SERVED.  The raw NEO1 rows the
     streaming reader collects carry the *stored* tree_n — before the position fix, the apex → cell
     rule (rb1) and tree QA — so tree figures come from ``ca._load_chunk`` like every other read path."""
-    th = np.zeros(256, np.int64); n_trees = 0
+    th = np.zeros(256, np.int64); thh = np.zeros(256, np.int64); n_trees = 0
     order = np.argsort(src_chunk, kind='stable')
     sc = src_chunk[order]; sid = ids[order]
     cuts = np.flatnonzero(np.concatenate([[True], sc[1:] != sc[:-1], [True]]))
@@ -678,14 +692,14 @@ def _trees_served(ids: np.ndarray, src_chunk: np.ndarray, refs: list, hdrs: dict
         if not len(ch.trees):
             continue
         tn = ch.obs['tn'].astype(np.int64)
-        if b - a == ch.cells:
-            w = ch.trees
-        else:
-            w = ch.trees[np.repeat(np.isin(ch.ids, sid[a:b]), tn)]
+        w = ch.trees; ci = np.repeat(np.arange(ch.cells), tn)
+        if b - a != ch.cells:
+            m = np.repeat(np.isin(ch.ids, sid[a:b]), tn); w = w[m]; ci = ci[m]
         n_trees += int(w.size)
         if w.size:
             th += _th_of_words(w)
-    return n_trees, th
+            thh += _th_of_words(w[tree_slope.high_words(ref.kg, ch.ids, ch.obs['s90'], ci, w)])
+    return n_trees, th, thh
 
 
 def _rows_wanted(kg: str, hdr: dict, fh, rows: list[dict], want_by_r10: dict) -> list[tuple]:
@@ -784,8 +798,8 @@ def _acc_for_cells_fast(ids: np.ndarray) -> dict:
     sel = order[first]
     t = ca.Table(cid[sel], obs[sel], krank[sel], kgs, src_chunk[sel], np.zeros(sel.size, np.int64), chunk_refs)
     a = _acc_from_table(t, hdrs, trees=False)
-    a['trees'], th = _trees_served(t.ids, t.src_chunk, chunk_refs, hdrs)
-    a['th'] = _th_list(th)
+    a['trees'], th, thh = _trees_served(t.ids, t.src_chunk, chunk_refs, hdrs)
+    a['th'] = _th_list(th); a['thh'] = _th_list(thh)
     return a, hdrs
 
 
@@ -1004,6 +1018,8 @@ def stats_unit_route():
     except ValueError:
         raise StatsError(400, 'min_height / max_height are metres (inclusive), 0 <= min_height <= max_height')
     tw = tree_window(mn, mx)
+    if (a.get('include_high_risk') or '').lower() in ('1', 'true', 'yes', 'on'):
+        tw = (*(tw or (None, None)), True)
     t0 = time.time()
     deadline = t0 + BUDGET_S
     envs: list[dict] = []
@@ -1070,7 +1086,7 @@ def stats_unit_route():
         if kind in ('cells', 'cells_key'):
             body['unit'] = pending_unit
             body['poll'] = f'/api/v1/stats/unit?unit=cells&key={pending_unit["key"]}&scale={scale}'
-            body['poll'] += ''.join(f'&{k}={request.args[k]}' for k in ('min_height', 'max_height') if request.args.get(k))
+            body['poll'] += ''.join(f'&{k}={request.args[k]}' for k in ('min_height', 'max_height', 'include_high_risk') if request.args.get(k))
         r = Response(ca._dumps(body, pretty), status=202, mimetype='application/json')
         r.headers['Retry-After'] = str(RETRY_AFTER_S); r.headers['Cache-Control'] = 'no-store'
         return r

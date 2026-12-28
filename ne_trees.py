@@ -36,6 +36,7 @@ import cells_api as ca
 import ne_pos_fix as _pos_fix
 import ne_rebin as _rebin
 import tree_rule
+import tree_slope
 
 log = logging.getLogger('ne_trees')
 
@@ -228,7 +229,7 @@ _fr_cache: dict = {}
 def flag_rev(kg: str) -> str:
     """State token of the reader flags of one KG file ('' = none) — part of the /trees/bbox ETag and the
     validity key of :func:`_flags`, so a flag / retract / moderation shows on the next request in every
-    worker.  Machine rows (auto-linear) are left out: ``ne_linear.state_token`` covers them.
+    worker.  Machine rows (auto-linear, auto-slope) are left out: ``ne_linear`` / ``tree_slope.state_token`` cover them.
     A hash of what the rows say (not of when / how often: a folded repeat changes nothing).
     One tiny indexed query per KG, and only when the DB changed since the last look (data_version)."""
     try:
@@ -240,11 +241,9 @@ def flag_rev(kg: str) -> str:
         if hit and hit[0] == gt:
             return hit[1]
         pf._load_dict(c)
-        auto = pf._DICT.get(('source', 'auto-linear'))
         h = hashlib.sha1(); n = 0
         for row in c.execute('SELECT skey, cell, layer, claim, status, lon_e6, lat_e6, observed, expected, epoch FROM report '
-                             f'WHERE kg=? AND cell IS NOT NULL AND (source IS NULL OR source != ?) AND {pf.PUB_SQL} ORDER BY id',
-                             (str(kg), -1 if auto is None else auto)):
+                             f'WHERE kg=? AND cell IS NOT NULL AND {pf.tree_qc_sql()} AND {pf.PUB_SQL} ORDER BY id', (str(kg),)):
             h.update(repr(tuple(row)).encode()); n += 1
         tok = f'{n}.{h.hexdigest()[:12]}' if n else ''
         if len(_fr_cache) > 20000:
@@ -283,16 +282,15 @@ def _flags(kg: str, kind: str) -> tuple:
         clm = [pf._DICT.get(('claim', x)) for x in NEGATIVE_CLAIMS]
         lay = [x for x in lay if x is not None]; clm = [x for x in clm if x is not None]
         if lay and clm:
-            # machine reports of ne_linear hide single apices (ne_linear.hidden), never the whole cell
-            auto = pf._DICT.get(('source', 'auto-linear'))
+            # machine reports of the tree QCs never hide a cell: ne_linear hides single apices itself, tree_slope none
             tree_layer = pf._DICT.get(('layer', 'trees')) if kind == 'trees' else None
             ok_id = pf._DICT.get(('claim', 'looks_right'))
             q = ('SELECT cell, layer, lon_e6, lat_e6, observed, skey, expected, epoch, status, claim FROM report WHERE kg=? AND cell IS NOT NULL '
-                 'AND status IN (0,1) AND layer IN (%s) AND (claim IN (%s) OR (claim=? AND skey < ?)) AND (source IS NULL OR source != ?)'
-                 % (','.join('?' * len(lay)), ','.join('?' * len(clm)))) + f' AND {pf.PUB_SQL}'
+                 'AND status IN (0,1) AND layer IN (%s) AND (claim IN (%s) OR (claim=? AND skey < ?))'
+                 % (','.join('?' * len(lay)), ','.join('?' * len(clm)))) + f' AND {pf.tree_qc_sql()} AND {pf.PUB_SQL}'
             ll = []; crows = []
             for cell, layer, lo, la, obs, skey, exp, ep, stt, clid in c.execute(
-                    q, (kg, *lay, *clm, -1 if ok_id is None else ok_id, -(1 << 32), -1 if auto is None else auto)):
+                    q, (kg, *lay, *clm, -1 if ok_id is None else ok_id, -(1 << 32))):
                 if skey < -(1 << 32):
                     # "same tree" flag (tree_crown.py) or the objection to one: keyed by the extra apex itself
                     if tree_layer is not None and layer == tree_layer:
@@ -448,6 +446,7 @@ def _decode_chunk_uncached(key, kg: str, r: dict, hdr: dict, kind: str) -> dict:
          'x': x.astype(np.int32), 'y': y.astype(np.int32), 'h': hs.astype(np.float32),
          'cell': ch.ids[cell_idx].astype(np.uint64)}
     if kind == 'trees':
+        d['s90'] = ch.obs['s90'][cell_idx]           # cell slope: tree_slope stage 1
         ok = _rebin.marker_keep(hdr, int(r['r10']), hs, ch.t_src)   # header verdict, else tree_rule.keep_mask(
         d.update(crown_m2=dec['crown_m2'].astype(np.float32), species=dec['species'].astype(np.uint8),
                  vitality=dec['vitality'].astype(np.uint8), ndsm_only=dec['ndsm_only'].astype(bool))
@@ -515,6 +514,7 @@ def bbox_state(w, s, e, n) -> dict:
     have = [k for k in kgs_all if k in files]
     pending, not_proc = ca.split_missing([k for k in kgs_all if k not in files])
     digs = sorted(f'{k}:{files[k].get("neo1_digest")}{_pos_fix.tag(k)}' for k in have)
+    digs.append('ts=' + tree_slope.state_token(have))      # height-risk rule, 1 m measurements, human verdicts
     if len(have) > 1:
         digs.append(OWN_ID)      # KG-overlap dedupe (2026-11-22): bodies changed only where KGs meet
     mt = max([float(files[k].get('mtime') or 0) for k in have] or [0.0])
@@ -532,7 +532,7 @@ def bbox_state(w, s, e, n) -> dict:
 # ── query ──────────────────────────────────────────────────────────────
 
 MAX_LIMIT_COLUMNS = 100000      # format=columns: one call carries a whole 0.025° tile (≈ 31k apices ≥ 3 m)
-_TREE_FIELDS = ('lon', 'lat', 'h_m', 'crown_m2', 'species', 'vitality', 'ndsm_only', 'cell', 'kg_code', 'x', 'y', 'taxon', 'h_user_m', 'dbh_cm', 'tree_id', 'state', 'state_date', 'note')
+_TREE_FIELDS = ('lon', 'lat', 'h_m', 'crown_m2', 'species', 'vitality', 'ndsm_only', 'cell', 'kg_code', 'x', 'y', 'h_up', 'h_risk', 'h_risk_source', 'als_year', 'taxon', 'h_user_m', 'dbh_cm', 'tree_id', 'state', 'state_date', 'note')
 _STRUCT_FIELDS = ('lon', 'lat', 'h_m', 'type', 'h_robust_m', 'area_m2', 'confidence', 'dh_m', 'cell', 'kg_code', 'x', 'y')
 DEFAULT_COLUMNS = {'trees': ('lon', 'lat', 'h_m', 'crown_m2'), 'structures': ('lon', 'lat', 'h_m', 'type')}
 COLUMN_FIELDS = {'trees': _TREE_FIELDS, 'structures': _STRUCT_FIELDS}
@@ -635,7 +635,7 @@ def chunk_keep(ch, q: dict, hdr: dict | None = None):
 
 def collect(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit: int = DEFAULT_LIMIT,
             realistic: bool = True, types: set | None = None, max_height: float | None = None,
-            max_limit: int = MAX_LIMIT, notes: bool = True, off_file: bool = True) -> dict:
+            max_limit: int = MAX_LIMIT, notes: bool = True, off_file: bool = True, include_high_risk: bool = True) -> dict:
     """Column arrays (numpy) of all objects of ``kind`` in bbox, tallest first,
     ≤ limit (+1 row when more exist, so the caller can set ``truncated``).
 
@@ -643,7 +643,10 @@ def collect(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit: int
     so adjacent bands partition the apices.  Chunk accelerator: chunks are
     walked by their tallest object (``chunk.hmax/bmax``); chunks whose max is
     below ``min_height`` end the scan; once ``limit`` window objects are in
-    hand no chunk whose max cannot beat the limit-th one is opened."""
+    hand no chunk whose max cannot beat the limit-th one is opened.
+
+    ``include_high_risk=False`` leaves out trees whose height is unreliable on cliffs
+    (``tree_slope``); ``left_out_high_risk`` counts them among the chunks scanned."""
     if kind not in KINDS:
         raise ValueError(f'kind must be one of {KINDS}')
     t0 = time.time()
@@ -675,6 +678,7 @@ def collect(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit: int
     kg_ix: dict = {}                                   # kg -> index into kg_names
     kg_names: list = []
     q = _qa_state(st['kgs'] if realistic else (), kind)
+    no_high = kind == 'trees' and not include_high_risk; left_out = 0
 
     def kth_now() -> float:
         hs = np.concatenate([p[0]['h'] if p[1] is None else p[0]['h'][p[1]] for p in parts])
@@ -734,6 +738,11 @@ def collect(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit: int
                 m = mb if m is None else m & mb
         if realistic:
             m = _qa_mask(d, x_, kg, m, q)
+        if no_high:
+            hi = tree_slope.rows(kg, d['x'], d['y'], d['s90'], d['cell'])['risk'] == tree_slope.HIGH
+            if hi.any():
+                left_out += int((hi if m is None else hi & m).sum())
+                m = ~hi if m is None else m & ~hi
         if type_codes is not None:
             mb = np.isin(d['type'], type_codes)
             m = mb if m is None else m & mb
@@ -800,7 +809,7 @@ def collect(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit: int
         n_out = lim
     return {'kind': kind, 'cols': out, 'n': n_out, 'kgs': st['kgs'], 'min_height': min_h, 'max_height': max_h,
             'limit': lim, 'pending_kgs': st['pending'], 'not_processed': st['not_processed'],
-            'dropped_qa': q['dropped'], 'dropped_linear': q['dropped_lin'], 'realistic': bool(realistic), 'truncated': truncated,
+            'left_out_high_risk': left_out, 'dropped_qa': q['dropped'], 'dropped_linear': q['dropped_lin'], 'realistic': bool(realistic), 'truncated': truncated,
             'chunks_scanned': scanned, 'chunks_in_bbox': len(rows), 'ms': round((time.time() - t0) * 1000, 1),
             'ready': st['ready'], 'state': st, **_frames_block(st['kgs']), **_user_blocks(kind, out if n_out else None, st['kgs'], w, s, e, n, min_h, max_h, notes),
             **_merged_block(q['crown_tops'], w, s, e, n, min_h, max_h, out if n_out else None)}
@@ -860,6 +869,25 @@ def _vitality(a: np.ndarray) -> list:
     return [ca.VITALITY[int(v)] if int(v) < len(ca.VITALITY) else None for v in a.tolist()]
 
 
+def _risk_cols(c: dict) -> tuple:
+    """(h_up, h_risk, h_risk_source) lists for the result rows of :func:`collect`; None where a tree is not rated."""
+    kg = c['kg']; n = len(kg); T = tree_slope
+    loss = np.full(n, np.nan, np.float32); risk = np.full(n, T.UNRATED, np.uint8); src = np.zeros(n, np.uint8)
+    for k in set(kg.tolist()):
+        i = np.flatnonzero(kg == k); r = T.rows(k, c['x'][i], c['y'][i], c['s90'][i], c['cell'][i])
+        loss[i], risk[i], src[i] = r['loss'], r['risk'], r['src']
+    up = np.round(T.h_up(c['h'], loss).astype(np.float64), 2); rk = risk.tolist()
+    return ([None if v != v else v for v in up.tolist()], [None if v == T.UNRATED else T.RISKS[v] for v in rk],
+            [None if v == T.UNRATED else T.SOURCES[q] for v, q in zip(rk, src.tolist())])
+
+
+def _als_col(c: dict) -> list:
+    """Flight year of the surface each height was measured on (newest BEV mosaic); None = unknown."""
+    import als_years
+    y, _ = als_years.cell_years_3035(c['x'].astype(np.float64), c['y'].astype(np.float64))
+    return [None if v == als_years.NULL else v for v in y.tolist()]
+
+
 def _stype(a: np.ndarray) -> list:
     return [ca.STRUCTURE_TYPES[int(v)] if int(v) < len(ca.STRUCTURE_TYPES) else None for v in a.tolist()]
 
@@ -879,11 +907,16 @@ def columns_bbox(w, s, e, n, kind: str = 'trees', fields: tuple | None = None, *
         raise ValueError(f'unknown fields for {kind}: {",".join(bad)} (allowed: {",".join(COLUMN_FIELDS[kind])})')
     c = r['cols']; n_out = r['n']
     cols: dict = {}
+    rn = ('h_up', 'h_risk', 'h_risk_source'); rk = dict(zip(rn, _risk_cols(c))) if n_out and set(rn) & set(want) else {}
     for f in want:
         if not n_out:
             cols[f] = []; continue
         if f in ('lon', 'lat'):
             cols[f] = np.round(c[f], 6).tolist()
+        elif f in rk:
+            cols[f] = rk[f]
+        elif f == 'als_year':
+            cols[f] = _als_col(c)
         elif f == 'h_m':
             cols[f] = np.round(c['h'].astype(np.float64), 2).tolist()
         elif f in ('crown_m2', 'h_robust_m', 'dh_m'):
@@ -917,11 +950,11 @@ def columns_bbox(w, s, e, n, kind: str = 'trees', fields: tuple | None = None, *
 
 def points_bbox(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit: int = DEFAULT_LIMIT,
                 realistic: bool = True, types: set | None = None, max_height: float | None = None, notes: bool = True,
-                off_file: bool = True) -> dict:
+                off_file: bool = True, include_high_risk: bool = True) -> dict:
     """All objects of ``kind`` in bbox as row dicts, tallest first, ≤ limit
     (see :func:`collect` for the scan semantics)."""
     r = collect(w, s, e, n, kind, min_height=min_height, limit=limit, realistic=realistic, types=types,
-                max_height=max_height, notes=notes, off_file=off_file)
+                max_height=max_height, notes=notes, off_file=off_file, include_high_risk=include_high_risk)
     c = r['cols']; out = []
     if r['n']:
         lon = np.round(c['lon'], 7).tolist(); lat = np.round(c['lat'], 7).tolist()
@@ -929,12 +962,14 @@ def points_bbox(w, s, e, n, kind: str = 'trees', min_height: float = 0.0, limit:
         if kind == 'trees':
             cr = c['crown_m2'].astype(np.float64).tolist(); sp = _species(c['species']); vi = _vitality(c['vitality'])
             nd = c['ndsm_only'].tolist()
+            up, rk, rs = _risk_cols(c); ay = _als_col(c)
             for i in range(r['n']):
                 crown_m2 = cr[i]
                 out.append({'lon': lon[i], 'lat': lat[i], 'height_m': hh[i],
                             'crown_d_m': round(2.0 * math.sqrt(crown_m2 / math.pi), 1) if crown_m2 > 0 else None,
                             'crown_m2': round(crown_m2, 1), 'species': sp[i], 'vitality': vi[i], 'ndsm_only': bool(nd[i]),
-                            'confidence': None, 'cell': f'{int(cell[i]):x}', 'kg_code': kgs[i]})
+                            'confidence': None, 'cell': f'{int(cell[i]):x}', 'kg_code': kgs[i],
+                            'h_up': up[i], 'h_risk': rk[i], 'h_risk_source': rs[i], 'als_year': ay[i]})
         else:
             ty = _stype(c['type']); hr = np.round(c['h_robust_m'].astype(np.float64), 2).tolist()
             ar = c['area_m2'].tolist(); cf = np.round(c['conf'].astype(np.float64), 2).tolist()

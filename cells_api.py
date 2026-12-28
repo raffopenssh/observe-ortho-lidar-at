@@ -1366,6 +1366,10 @@ def table_json(t: Table, dec: OrderedDict, *, ids=None, res: int = RES, layers=(
     top_keys = ['cell', 'res', 'kg'] + [nm for nm, _ in top]
     top_cols = [hexes, [res] * n, kgc] + [c for _, c in top]
     rows = [dict(zip(top_keys, vals)) for vals in zip(*top_cols)]
+    if res == RES and 'tree_h_max' in cols and len(t) == n:
+        import tree_slope
+        rk = tree_slope.terrain_class(t.obs['s90']).tolist(); tn = t.obs['tn'].tolist()
+        groups['trees'].append(('h_risk', [None if not c or r == 255 else tree_slope.RISKS[r] for r, c in zip(rk, tn)]))
     for g, items in groups.items():
         keys = [k for k, _ in items]
         subs = [dict(zip(keys, vals)) for vals in zip(*[c for _, c in items])]
@@ -1890,7 +1894,7 @@ def _render(t: Table, hdrs: dict, meta: dict, *, fmt: str, res: int, layers: tup
 
 
 def _render_inner(t: Table, hdrs: dict, meta: dict, *, fmt: str, res: int, layers: tuple, fields, centres: bool) -> Response:
-    etag = _etag(hdrs)
+    etag = _etag(hdrs, __import__('tree_slope').RULE_ID if fmt in ('json', 'geojson') else '')    # bodies with trees.h_risk
     partial = bool(meta.get('partial'))
     if fmt == 'bin':
         if res != RES:

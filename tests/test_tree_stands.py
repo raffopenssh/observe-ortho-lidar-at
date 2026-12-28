@@ -41,21 +41,28 @@ def test_h3_ranges_match_hierarchy():
 def test_summary_rollup_and_meta():
     t = _t(); m = t['meta']
     a = ts.summary()['areas'][0]
-    assert a['trees'] == m['apices'] and a['at_least'] == m['at_least'] and a['hexes'] == m['hexes']
+    al = ts.summary(include_high_risk=True)['areas'][0]
+    assert a['trees'] == al['trees'] == m['apices'] and al['at_least'] == m['at_least'] and a['hexes'] == m['hexes']
+    assert al['left_out_high_risk'] == 0 and a['high_risk_at_least'] == al['high_risk_at_least'] == m['high_at_least']
+    assert [x + y for x, y in zip(a['at_least'], a['high_risk_at_least'])] == m['at_least']
+    assert a['left_out_high_risk'] == m['high_at_least'][0] and a['tallest']['tallest_m'] <= al['tallest']['tallest_m']
     c = h3.int_to_str(int(t['ids'][len(t['ids']) // 3])); p = h3.cell_to_parent(c, 6)
     r = ts.summary([{'id': 1, 'h3': [p]}, {'id': 2, 'h3': list(h3.cell_to_children(p, 8))}])['areas']
-    assert r[0]['trees'] == r[1]['trees'] > 0 and r[0]['bands'] == r[1]['bands'] and sum(r[0]['bands']) == r[0]['trees']
+    assert r[0]['trees'] == r[1]['trees'] > 0 and r[0]['bands'] == r[1]['bands'] and sum(r[0]['bands']) + r[0]['left_out_high_risk'] == r[0]['trees']
     for res in (10, 8, 6):
         hx = ts.hexes({'h3': [p]}, res=res, bands=True)
         assert hx['trees'] == r[0]['trees'] == sum(hx['columns']['trees'])
         assert np.sum(hx['columns']['bands'], axis=0).tolist() == r[0]['bands']
+        assert sum(hx['columns']['high_risk']) == r[0]['left_out_high_risk'] and hx['left_out_high_risk'] == 0    # no height window
+        w = ts.hexes({'h3': [p]}, res=res, min_height=20); v = ts.hexes({'h3': [p]}, res=res, min_height=20, include_high_risk=True)
+        assert w['trees'] + w['left_out_high_risk'] == v['trees'] and v['left_out_high_risk'] == 0
     assert ts.hexes({'h3': [p]}, res=6)['columns']['h3'] == [p]
 
 
 def test_matches_tree_stats():
     """Same pass, same apices, same gen as the national table -> identical band totals."""
     import tree_stats
-    st = tree_stats.national(); m = _t()['meta']
+    st = tree_stats.national(True); m = _t()['meta']
     if st.get('gen') != m['gen']:
         print('  (skip: national gen', st.get('gen'), '!= stands gen', m['gen'], ')'); return
     assert st['apices'] == m['apices'] and [a['apices'] for a in st['at_least']] == m['at_least']
@@ -70,6 +77,8 @@ def test_stands_ranking():
     for i, a in enumerate(s):           # separation
         for b in s[:i]:
             assert h3.great_circle_distance((a['lat'], a['lon']), (b['lat'], b['lon']), unit='m') >= r['separation_m'] * 0.98
+    q = ts.stands(min_height=40, limit=10, include_high_risk=True)
+    assert r['matched']['trees'] + r['matched']['left_out_high_risk'] == q['matched']['trees'] and q['matched']['left_out_high_risk'] == 0
     raw = ts.stands(min_height=40, limit=10, separation_m=0)['stands']
     assert raw[0]['h3'] == s[0]['h3']
     w = ts.stands(min_height=20, max_height=30, area={'kg': s[0]['kg']}, bands=True)
@@ -114,6 +123,11 @@ def test_hex_blob_exact():
     assert c['id'].tolist() == np.unique(par).tolist()
     assert int(c['trees'].sum()) == 6 and (c['bands'].sum(1) == c['trees']).all()
     assert int(c['h_sum'].sum()) == round((7.75 + 27.5 + 180.25) * 4) and int(c['tallest'].max()) == 243
+    assert not c['high_risk'].any() and (c['tallest_all'] == c['tallest']).all()
+    high = np.zeros_like(hist); high[2, 11] = 3                          # all three tall ones stand on a cliff
+    c = cn.decode(gzip.decompress(ts._hex_blob(9, ids, hist, top, hsum, 'g', 't', high, np.array([4.25, 27.5, 0], np.float32))[0]))[1]
+    assert int(c['trees'].sum()) == 6 and (c['bands'].sum(1) + c['high_risk'] == c['trees']).all() and int(c['high_risk'].sum()) == 3
+    assert int(c['tallest'].max()) == 110 and int(c['tallest_all'].max()) == 243
 
 
 if __name__ == '__main__':

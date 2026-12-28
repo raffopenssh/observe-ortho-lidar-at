@@ -856,6 +856,19 @@ def auto_cells(kg, source: str, status: str = 'rejected') -> set:
     return {int(r[0]) for r in c.execute(q, a)}
 
 
+# machine sources whose reports are the RECORD of a tree QC, not a request to hide what they name:
+# ne_linear hides single apices itself, tree_slope hides nothing.  Every reader that turns reports
+# into hidden trees / cells, or moves them with a tree, leaves these out.
+TREE_QC_SOURCES = ('auto-linear', 'auto-slope')
+
+
+def tree_qc_sql() -> str:
+    """SQL condition 'not a tree-QC machine report'.  Resolved in the database, not in this process'
+    dict: the first report of a source is written by a job, long after a web worker loaded its dict."""
+    return ("(source IS NULL OR source NOT IN (SELECT id FROM dict WHERE kind='source' AND val IN ("
+            + ','.join(f"'{s}'" for s in TREE_QC_SOURCES) + ')))')
+
+
 def source_id(source: str):
     c = _conn()
     _load_dict(c)

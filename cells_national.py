@@ -48,12 +48,14 @@ import cells_api as ca
 import cells_bins as cb
 import ne_h3
 import ne_green_fix as _green_fix
+import tree_slope
 
 log = logging.getLogger('cells_national')
 
 # === SECTION: constants / field table ===
 
-ALGO = 'national-2'              # national-2 (2026-11-03): + tree_hh (apices per 5 m height band)
+ALGO = 'national-3'              # national-3 (2026-12-28): + tree_hh_high, canopy_h_top_ok (tree_slope)
+#                                 national-2 (2026-11-03): + tree_hh (apices per 5 m height band)
 MAGIC = cb.MAGIC
 NAT_DIR = ca.NE_DIR / 'national'
 CACHE_DIR = NAT_DIR / 'cache'
@@ -120,6 +122,10 @@ _f('canopy_h_top', 'u8', '×0.5 m', U8_UNK, 'tallest apex anywhere in the cell (
 _f('tree_hh', 'u16', 'count per 5 m band (header.tree_hh_bands)', None,
    'apices (h ≥ 3 m, every res-12 child, unsaturated) per height band: 0 = 3–5 m, 1 = 5–10 m, … k = 5k–5(k+1) m, 11 = 55 m+; '
    'sum = tree_n (exact)', 'hist', shape=[12], src='net1')
+_f('tree_hh_high', 'u16', 'count per 5 m band (header.tree_hh_bands)', None,
+   'part of tree_hh whose height is unreliable on cliffs / steep slopes (h_risk high, tree_slope); height statistics leave it out: '
+   'tree_hh - tree_hh_high', 'hist', shape=[12], src='net1')
+_f('canopy_h_top_ok', 'u8', '×0.5 m', U8_UNK, 'tallest apex in the cell without the high-risk heights (max)', 'max', src='net1')
 
 ALIASES = {'elev_m': 'elev_mean', 'slope': 'slope_mean', 'consistency': 'verdict', 'consistency_n': 'verdict'}
 DEFAULT_FIELDS = ('n_cells', 'n_obs', 'verdict', 'elev_mean', 'slope_mean', 'h_max', 'canopy', 'bld_h_max',
@@ -209,7 +215,7 @@ class Acc:
                     'bld_h_max.s': zero_f, 'bld_h_max.c': zero_i, 'bld_h_p50.s': zero_f, 'bld_h_p50.c': zero_i,
                     'bld_h_top': zero_f, 'struct_h_max.s': zero_f, 'struct_h_max.c': zero_i,
                     'canopy_h_p90.s': zero_f, 'canopy_h_p90.c': zero_i, 'canopy_h_p50.s': zero_f,
-                    'canopy_h_p50.c': zero_i, 'canopy_h_top': zero_f})
+                    'canopy_h_p50.c': zero_i, 'canopy_h_top': zero_f, 'canopy_h_top_ok': zero_f})
         ci, words = t.gather_structures()
         if words.size:
             d = ca.decode_structures(words)
@@ -231,11 +237,11 @@ class Acc:
                 out['bld_h_top'] = top
         # --- NET1 -----------------------------------------------------------
         ci, words = t.gather_trees()
-        out['tree_hh'] = np.zeros((m, TREE_HH_BANDS), np.int64)
+        out['tree_hh'] = np.zeros((m, TREE_HH_BANDS), np.int64); out['tree_hh_high'] = out['tree_hh']
         if words.size:
-            h = ca.decode_trees(words)['h_m']
+            h = ca.decode_trees(words)['h_m']; high = tree_slope.high_table(t, ci, words)
             if self.stands is not None:
-                self.stands.add(t, observed, ci, h)
+                self.stands.add(t, observed, ci, h, high)
             band = tree_hh_band(h)
             out['tree_hh'] = np.bincount(inv[ci] * TREE_HH_BANDS + band, minlength=m * TREE_HH_BANDS).reshape(m, TREE_HH_BANDS).astype(np.int64)
             hx, c50, c90, _ = cb._per_cell_stats(ci, h, n)
@@ -244,6 +250,10 @@ class Acc:
             out['canopy_h_p50.s'] = bc(has, np.nan_to_num(c50)); out['canopy_h_p50.c'] = bc(has)
             top = np.zeros(m); np.maximum.at(top, inv[has], np.nan_to_num(hx)[has])
             out['canopy_h_top'] = top
+            out['canopy_h_top_ok'] = top
+            if high.any():
+                out['tree_hh_high'] = np.bincount((inv[ci] * TREE_HH_BANDS + band)[high], minlength=m * TREE_HH_BANDS).reshape(m, TREE_HH_BANDS).astype(np.int64)
+                top = np.zeros(m); np.maximum.at(top, inv[ci][~high], h[~high]); out['canopy_h_top_ok'] = top
         self.parts.append(out)
 
     def reduce(self) -> dict:
@@ -263,7 +273,7 @@ class Acc:
 
 
 def _reduce_col(k: str, a: np.ndarray, inv: np.ndarray, m: int) -> np.ndarray:
-    if k in ('bld_h_top', 'canopy_h_top'):
+    if k in _MAX_KEYS:
         out = np.zeros(m); np.maximum.at(out, inv, a); return out
     if a.ndim == 2:
         return np.stack([np.bincount(inv, weights=a[:, g], minlength=m) for g in range(a.shape[1])], axis=1)
@@ -304,8 +314,7 @@ def finalise(red: dict) -> 'OrderedDict[str, np.ndarray]':
         elif agg == 'hist':
             cols[name] = np.clip(red[name], 0, 65535).astype(NP_DT[dt])
         elif agg == 'max':
-            key = {'bld_h_top': 'bld_h_top', 'canopy_h_top': 'canopy_h_top'}[name]
-            v = red[key]; valid = v > 0
+            v = red[name]; valid = v > 0
             cols[name] = _q(v * 2.0, valid, dt, f['nodata'])    # metres → ×0.5 m
         else:  # mean
             s = red[name + '.s']; c = red[name + '.c']
@@ -388,7 +397,7 @@ def current_gen() -> str:
     apex set, 2026-11-22); hourly linear-noise churn of that token is absorbed by
     :func:`minor_drift`."""
     tq = ca._tree_qa.corpus_sig()
-    h = hashlib.sha256(f'{ALGO}|{_green_fix.FIX_ID}|{ca.cells_generation()}|tq|{tq["id"]}|{tq["tok"]}'.encode())
+    h = hashlib.sha256(f'{ALGO}|{_green_fix.FIX_ID}|{ca.cells_generation()}|tq|{tq["id"]}|{tq["tok"]}|ts|{tree_slope.corpus_token()}'.encode())
     return h.hexdigest()[:24]
 
 
@@ -422,7 +431,7 @@ def minor_drift(meta: dict | None, files: dict, now: float | None = None) -> dic
     """→ ``{changed_files, cells_delta, age_d}`` when the corpus moved so
     little since *meta*'s build that the rebuild can wait, else None."""
     import calendar
-    if not meta or meta.get('algo') != ALGO or meta.get('green_fix') != _green_fix.FIX_ID:
+    if not meta or meta.get('algo') != ALGO or meta.get('green_fix') != _green_fix.FIX_ID or meta.get('tree_slope') != tree_slope.RULE_ID:
         return None
     try:
         built = calendar.timegm(time.strptime(meta['built_at'], '%Y-%m-%dT%H:%M:%SZ'))
@@ -481,19 +490,19 @@ PROGRESS = NAT_DIR / 'progress.json'
 GROUP_RES = 6                    # duplicate res-10 ids are batched per res-6 parent (<= ~750 ids)
 JOBS = max(1, int(os.environ.get('CELLS_NATIONAL_JOBS', min(2, os.cpu_count() or 1))))
 MAX_ROUNDS = 3                   # re-plan rounds when the corpus moves under a running build
-_MAX_KEYS = ('bld_h_top', 'canopy_h_top')
-_STAND_DT = ('<u8', '<u4', '<f4', '<f8', '<u4', '<f8', '<u4', '<u4')   # tree_stands.StandAcc part tuple
-_STAND_MAX = (2, 7)
+_MAX_KEYS = ('bld_h_top', 'canopy_h_top', 'canopy_h_top_ok')
+_STAND_DT = ('<u8', '<u4', '<f4', '<f8', '<u4', '<f8', '<u4', '<u4', '<u4', '<f4')   # tree_stands.StandAcc part tuple
+_STAND_MAX = (2, 7, 9)
 
 
 def _base_sig() -> str:
     import tree_stands
-    return f'{PARTS_ALGO}|{ALGO}|{tree_stands.ALGO}|{_green_fix.FIX_ID}|{ca._tree_qa.THX_ID}|{ca.RES}'
+    return f'{PARTS_ALGO}|{ALGO}|{tree_stands.ALGO}|{tree_slope.RULE_ID}|{_green_fix.FIX_ID}|{ca._tree_qa.THX_ID}|{ca.RES}'
 
 
 def _kg_sig(kg: str, digest) -> str:
     """Everything ``cells_api._load_chunk`` reads for one product file, as a token."""
-    return f'{digest}{ca._pos_fix.tag(kg)}|{ca._tree_qa.kg_tok(kg, digest)}'
+    return f'{digest}{ca._pos_fix.tag(kg)}|{ca._tree_qa.kg_tok(kg, digest)}|{tree_slope.tok(kg)}'
 
 
 def _sha(*parts) -> str:
@@ -600,7 +609,7 @@ def _load_unit(uid: str, d: Path | None = None, what: str = 'all'):
             if what == 'ids':
                 stand = (z['s0'],)
             else:
-                stand = tuple(z[f's{i}'].astype(_STAND_DT[i], copy=False) for i in range(8))
+                stand = tuple(z[f's{i}'].astype(_STAND_DT[i], copy=False) for i in range(len(_STAND_DT)))
     return red, stand
 
 
@@ -846,12 +855,12 @@ def merge_units(units: list[dict], prog: Progress | None = None, d: Path | None 
     del out
     so = None
     if us.size:
-        so = [us] + [None] * 7
+        so = [us] + [None] * (len(_STAND_DT) - 1)
         for i, uid in enumerate(ids):
             _, stand = _load_unit(uid, d)
             if stand is not None:
                 idx = np.searchsorted(us, stand[0])
-                for j in range(1, 8):
+                for j in range(1, len(_STAND_DT)):
                     a = stand[j]
                     if so[j] is None:
                         so[j] = np.zeros((us.size, *a.shape[1:]), a.dtype)
@@ -936,7 +945,7 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
         kgs = sorted(files)
         epoch = ca._epoch_pin()
         built_at = _iso_now()
-        out_meta = {'algo': ALGO, 'gen': gen, 'epoch': epoch, 'built_at': built_at, 'kgs': len(kgs),
+        out_meta = {'algo': ALGO, 'tree_slope': tree_slope.RULE_ID, 'gen': gen, 'epoch': epoch, 'built_at': built_at, 'kgs': len(kgs),
                     'units': len(units), 'units_built': built, 'chunks': sum(u['chunks'] for u in units),
                     'chunks_read': chunks_read, 'dup_r10s': int(sum(u['r10s'].size for u in units if u['kind'] == 'g')),
                     'rows': {}, 'bytes_gz': {}, 'fields': [f for f in FIELDS if f != 'id'],

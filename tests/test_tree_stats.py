@@ -15,7 +15,9 @@ def test_live():
     n = tree_stats.national()
     if n is None:
         print('skip test_live (no national table)'); return
-    assert n['apices'] == sum(b['apices'] for b in n['height_bands']) == n['at_least'][0]['apices']
+    w = tree_stats.national(True); lo = n['left_out_high_risk']
+    assert w['left_out_high_risk'] == 0 and n['apices'] == w['apices'] == sum(b['apices'] for b in w['height_bands']) == w['at_least'][0]['apices']
+    assert n['apices'] - lo == sum(b['apices'] for b in n['height_bands']) == n['at_least'][0]['apices']
     assert n['apices'] == sum(e['apices'] for e in n['by_elevation']), 'elevation bands must partition'
     assert [a['apices'] for a in n['at_least']] == sorted((a['apices'] for a in n['at_least']), reverse=True)
     if n.get('by_state'):

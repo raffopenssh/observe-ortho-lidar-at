@@ -632,6 +632,7 @@ def system_rows(w, s, e, n, kgs, min_h: float = 0.0, max_h: float | None = None)
             'cell': np.array([h3.str_to_int(h3.latlng_to_cell(float(b), float(a), 12)) for a, b in zip(lon, lat)], np.uint64),
             'crown_m2': cat(lambda st, j: st['sys_crown'][j], np.float32), 'species': cat(lambda st, j: st['sys_sp'][j], np.uint8),
             'vitality': cat(lambda st, j: st['sys_vit'][j], np.uint8), 'ndsm_only': cat(lambda st, j: st['sys_nd'][j], bool),
+            's90': np.full(lon.size, 255, np.uint8),      # terrain unknown -> height risk null
             'kg': kg}
 
 
@@ -1733,10 +1734,10 @@ def rekey_tree_flags(dry: bool = False) -> dict:
     """One-off repair: tree-layer point flags written before 2026-11-21 were filed under the KG
     of their cell; where another KG's file serves the apex they never took effect."""
     c = _conn(); pf._load_dict(c)
-    lay = pf._DICT.get(('layer', 'trees')); auto = pf._DICT.get(('source', 'auto-linear'))
+    lay = pf._DICT.get(('layer', 'trees'))
     n = moved = 0
     for r in c.execute('SELECT id, kg, lon_e6, lat_e6 FROM report WHERE layer=? AND lon_e6 IS NOT NULL AND cell IS NOT NULL '
-                       'AND skey > ? AND (source IS NULL OR source != ?)', (lay, -(1 << 32), -1 if auto is None else auto)).fetchall():
+                       f'AND skey > ? AND {pf.tree_qc_sql()}', (lay, -(1 << 32))).fetchall():
         n += 1
         k = apex_kg(r['lon_e6'] / 1e6, r['lat_e6'] / 1e6)
         if k and k != r['kg']:

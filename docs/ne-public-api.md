@@ -624,6 +624,13 @@ the start of every `cells-bins` pass (`index_file` → digest, chunk rows, hmax,
   (single-KG bboxes keep bytes + ETag). `tools/tree_qa_check.py` compares the raw bbox answer
   (`api_other_kg` must be 0, `sum(tree_n) == count`).
 
+## 12f. Tree height risk in cell products (`tree_slope.py`)
+
+`tree_h`, `tree_h_max`, `canopy_h_*` and the NEO1 rows keep every raw height; bin / block / sample / container bytes, gens and
+ETags do not change. The class follows from `slope_p90`, which all of them carry; `/api/v1/trees/slope-risk` has thresholds and
+the measured exceptions. `/cells` JSON adds `trees.h_risk`. National: `tree_hh` stays raw, `tree_hh_high` = the high-risk part,
+`canopy_h_top_ok` = top without it. Details: `docs/tree-slope-risk.md`.
+
 ## 12d. Apex-height lists and national histogram (2026-11-03)
 
 * Bins, NEXB v2 blocks and the centre-child sample accept `tree_h`:

@@ -92,7 +92,7 @@ def test_tree_qa_fold():
         files = ca._files()
         if not files:
             return                                                 # no corpus on this host (public fork)
-        meta = {'algo': cn.ALGO, 'green_fix': cn._green_fix.FIX_ID, 'kgs': len(files), 'corpus': cn._corpus_sig(files),
+        meta = {'algo': cn.ALGO, 'tree_slope': cn.tree_slope.RULE_ID, 'green_fix': cn._green_fix.FIX_ID, 'kgs': len(files), 'corpus': cn._corpus_sig(files),
                 'built_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'build_started': time.time(),
                 'tree_qa': {'id': 'x+thx1', 'kgs': 3700, 'hidden': 300000}}
         assert cn.minor_drift(meta, files) is not None
@@ -149,6 +149,7 @@ def test_units_match_single_pass():
             assert np.array_equal(red[k], ref[k]), k
         assert sref is not None and all(np.array_equal(a, b) for a, b in zip(out['stands'], sref))
         assert int(out['stands'][1].sum()) == int(red['tree_hh'].sum())         # stands == tree_hh, apex for apex
+        assert int(out['stands'][8].sum()) == int(red['tree_hh_high'].sum()) and (red['tree_hh_high'] <= red['tree_hh']).all()
         # a second, parallel run over the same units reproduces the stored partials
         d2 = d / 'par'
         cn.run_units(sel, jobs=2, d=d2)

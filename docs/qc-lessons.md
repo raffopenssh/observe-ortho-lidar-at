@@ -367,6 +367,16 @@ class-1 guard; the cell rule `rb1` is read-time by design.
 * `dsm_void:` line, `python3 dsm_void.py --status|--list N|--kg CODE`,
   `python3 tests/test_dsm_void.py`.
 
+### 10. `height_slope` — tree heights on cliffs contain rock
+
+* **Symptom**: trees of 53-60 m on cliffs (Gesaeuse); at the same place the crown is 20-30 m above the ground uphill.
+* **Root cause**: `h = nDSM at the apex pixel` (`tree_inventory`). A crown that overhangs a cliff stands over the cliff foot.
+  The apex is a maximum of the nDSM, not of the DSM, so on a cliff the finder even prefers the crown pixel over the lowest ground.
+* **Rule / evidence / limits**: `docs/tree-slope-risk.md`.
+* **Detected by**: `tree_slope`, read time; files unchanged, no tree hidden.
+* **Guard for the next run**: at processing time the 1 m DTM is in memory, so `tree_slope.metrics` costs nothing there: write loss /
+  range4 / slope15 as columns of `tree_apices`. Not done here.
+
 ## Run history and v2.4 data quality (read this before touching a read-time fix)
 
 | when | what | effect on the data |

@@ -1249,6 +1249,9 @@ def dict_block() -> dict:
             'buildings': 'bld_* = objects of type roof / greenhouse / solar_panel (header.building_types); struct_h_max = any type; '
                          'stories_max uses the product rule max(1, round(h_max / 3 m))',
             'roof_dom': 'only where the product carries a roof hint (new_buildings features); 0 elsewhere — treat as unknown, not flat',
+            'tree height risk': 'heights on cliffs contain rock: every apex of a cell with slope_p90 >= the high_from of '
+                      'GET /api/v1/trees/slope-risk has an unreliable height. Derived from slope_p90, no column of its own; tree_h, tree_h_max '
+                      'and canopy_h_* keep the raw heights',
             'tree_h': 'RAGGED apex-height lists (nex-2, 2026-11-03): tree_h_n (u16, exact count, same population as the trees layer: '
                       'every apex h ≥ 3 m) then tree_h (u8 ×0.5 m, 1..254) — all cells\' lists back to back in row order, each sorted '
                       'ascending; off = [0, cumsum(tree_h_n)], cell k = tree_h[off[k]:off[k+1]]; count in [a,b) = two searchsorted per cell. '
