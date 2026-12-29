@@ -758,11 +758,12 @@ Tree height risk (rule {_ts.RULE_ID}). Three fields per tree on /api/v1/trees/bb
   Age is a different matter: a tree can be right for its flight year (als_year on each tree) and be gone today.
 Height mosaic (/api/v1/trees/mosaic): Height mosaic shows whether tall and short trees stand side by side or neighbours are
   equally tall. It describes the structure of a forest, not its age. It is computed from the detected trees, so it depends on
-  how well the laser flight resolved them. Checked in a pilot on 24 places at borders between flight years, comparing forest of
-  the same altitude (within 100 m) and stand height (within 2 m) up to 500 m on either side: no general step (median difference
-  0.10 on the log2 scale, 0.19 along random lines; signed mean -0.01). Exception: at two 2011 / 2015 borders near Vienna the
-  value changes by a factor of 2 to 3 right at the flight line, together with the number of detected trees. That is probably the
-  survey, and the denser side is 2015 at one border and 2011 at the other, so the year alone does not tell which side reads high.
+  how well the laser flight resolved them. Checked nationally on 942 border sections (5 km) between flight years, comparing
+  forest of the same altitude (within 100 m) and stand height (within 2 m) up to 500 m on either side, against the same
+  borders shifted into forest of a single flight: no average step (0.00 on the log2 scale), but a larger spread (rms 0.39
+  against 0.29). So a flight border typically adds a difference of about 20 %, up or down. Jumps by a factor of 2 or more: 22
+  sections, about 4 expected by chance, most of them in and south-west of the Wienerwald and near Wiener Neustadt. The flight year does not tell
+  which side reads high.
   Nothing is corrected; als_year is published beside the value. Compare across a flight border with care.
 What we do not have: field-measured ground truth. The classifier was trained on labels from the cadastre
 land-use map, OpenStreetMap and INVEKOS field parcels, and no accuracy figure per class is published.

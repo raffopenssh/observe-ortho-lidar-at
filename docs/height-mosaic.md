@@ -45,7 +45,40 @@ Measured, first national run 2026-12-29 (2 cores, `batch.slice`, gen 6625f1fa; 1
 All 8 reference cells agree: mosaic within 0.013, stand_h within 0.04 m, n within 1 %. Pair counts are 1 to 5 % lower
 because the reference trees went through rounded lon/lat, which lets about half of the pairs at exactly 8 m in.
 
-## Check 2: forest or survey
+## Check 2, national (2026-12-29, gen 6625f1fa): forest or survey
+Replaces the pilot verdict below ("no general step" was too kind: 24 places could not see this). Res-10 table, share >= 0.25,
+942 sections (5 km square x pair of flight years), same matching as the pilot. Control: the flight map shifted by 9 or 17 km in 10
+directions, measured only inside forest of one real flight (9 135 sections). Log2 steps, symmetric over both sides:
+
+| | real flight borders | shifted borders |
+|---|---|---|
+| mean, newer minus older | 0.00 | 0.00 |
+| median abs / rms | 0.21 / 0.39 | 0.18 / 0.29 |
+| sections with a factor 2 or more | 22 (2.3 %) | 0.46 % (4.3 expected) |
+| whole borders of 4 to 7 sections, rms of the mean step | 0.32 (n 60) | 0.13 |
+| whole borders of 3 or more sections with a mean step of 0.4 or more | 12 | 1.9 expected |
+
+* Extra spread at a flight border: sqrt(0.39^2 - 0.29^2) = 0.26 log2, about 20 %, up or down. For scale: the spread of the whole
+  layer around its usual value for altitude and stand height is about 0.8 log2 (sd).
+* The year does not predict the direction: offsets per year have no cross-validated skill (R2 -0.01). Don't correct by year.
+* Tree density: along shifted borders strong steps go with FEWER trees on the mosaic-rich side (r = -0.46, forest); at real borders
+  this link is gone (r = 0.05). In the two Wienerwald borders both rise together: a sign of tree detection. Cause not established.
+* The 12 whole borders and the 22 sections: `docs/height-mosaic-borders.json`. Six of the 12, with the largest steps, lie between 15.6 and 16.4 E,
+  47.7 and 48.3 N. About 2 of the 12 and 4 of the 22 are expected by chance.
+* Municipality (product) borders: only the pilot (119 lines); the national tables carry no municipality per cell.
+* Rohrach: 1.5 log2 above the usual value for its altitude and stand height (98th percentile of cells). Within the same 2023 flight
+  Bregenzerwald reads +1.05, Kleinwalsertal +0.40, Montafon +0.25, so the flight year alone does not explain it. The one testable border of
+  that block (10.21E 47.26N) reads -0.12 for 2023. Mostly forest, not proven.
+
+## QC notes for the next full Austria processing (no rerun for these alone)
+* **Trees dropped at municipality borders.** `/trees/bbox` lists trees whose `kg_code` is not the municipality that owns their res-12 cell
+  (0.02 to 0.3 % of the trees in 5 test areas); the merged cell tables leave them out, so `tree_n`, `/trees/hexes` and this layer miss
+  them. They are mostly separate trees (median 4 to 6 m from the next one). Effect here: up to 0.05 in mosaic and one or two 0.5 m
+  bins in stand_h near such borders. Shown by recomputing 5 areas: without these trees 4 of 5 agree with the served bytes to rounding
+  (one cell excepted); the fifth had input tiles missing. Where the merge drops them was not traced.
+* **Ground roughness**, see the last section.
+
+## Check 2, pilot: forest or survey
 Pilot: 24 places, 12 pairs of flight years, 3 x 3 tiles of 0.025 deg each. Cells up to 500 m on either side, matched by
 altitude +-100 m and stand_h +-2 m (partners within 1500 m). One log2 step per line:
 
