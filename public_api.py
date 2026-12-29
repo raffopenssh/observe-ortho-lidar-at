@@ -931,6 +931,52 @@ def trees_hexes():
         include_high_risk=_truthy(s.get('include_high_risk', ''))))
 
 
+def _bin_reply(etag: str, gen: str, body_gz, name: str):
+    """gzip'd NEX1 with ETag / 304; ``body_gz`` = callable, only run when the client has no current copy."""
+    hx = {'ETag': etag, 'Cache-Control': 'public, max-age=3600', 'X-Mosaic-Gen': gen,
+          'Access-Control-Expose-Headers': 'ETag, X-Mosaic-Gen', 'Vary': 'Accept-Encoding'}
+    inm = request.headers.get('If-None-Match') or ''
+    if request.method == 'GET' and (etag in [x.strip() for x in inm.split(',')] or inm.strip() == '*'):
+        return Response(status=304, headers=hx)
+    body = body_gz()
+    if 'gzip' in (request.headers.get('Accept-Encoding') or ''):
+        hx['Content-Encoding'] = 'gzip'
+    else:
+        import gzip as _gz
+        body = _gz.decompress(body)
+    hx['Content-Disposition'] = f'inline; filename="{name}"'
+    return Response(body, mimetype='application/octet-stream', headers=hx)
+
+
+@app.route('/api/v1/trees/mosaic', methods=['GET', 'POST'])
+def trees_mosaic():
+    """Height mosaic + stand height (height_mosaic.py): res 11 for an area, res 8..10 for an area or all of Austria."""
+    import gzip as _gz
+    import height_mosaic as hm
+    import tree_stands as ts
+    try:
+        src = _stands_args(); area = _stands_area(src); res = _num(src, 'res', int) or hm.RES
+        t = hm.table()
+        if t is None:
+            return _err('height mosaic not built yet', 503, retry_after_s=3600)
+        m = t['meta']; gen = m['gen']; rep = hashlib.md5((request.full_path + (json.dumps(src, sort_keys=True) if request.method == 'POST' else '')).encode()).hexdigest()[:12]
+        if str(src.get('format') or '').lower() == 'bin':
+            if not area:
+                if res not in hm.HEX_RESES:
+                    raise ValueError('all of Austria: res=8|9|10&format=bin; res 11 needs an area')
+                return _bin_reply(hm.etag(m, f'r{res}'), gen, (hm._dir() / f'hex{res}.nex.gz').read_bytes, f'height-mosaic-r{res}.nex')
+            return _bin_reply(hm.etag(m, rep), gen, lambda: _gz.compress(hm.query(area, res, True), 6), f'height-mosaic-area-r{res}.nex')
+        tag = 'W/' + hm.etag(m, rep)
+        if request.method == 'GET' and tag in [x.strip() for x in (request.headers.get('If-None-Match') or '').split(',')]:
+            return Response(status=304, headers={'ETag': tag, 'Cache-Control': 'public, max-age=3600', 'X-Mosaic-Gen': gen})
+        out = dict(hm.query(area, res), meta=_meta())
+    except (ts.BadQuery, ValueError, TypeError) as e:
+        return _err(str(e), 400, docs='/api/v1/docs/llm.txt')
+    r = _json(out, max_age=3600, etag=tag) if request.method == 'GET' else _json(out)
+    r.headers['X-Mosaic-Gen'] = gen
+    return r
+
+
 @app.route('/api/v1/landmarks/bbox')
 def landmarks_bbox():
     bb, err = _bbox_or_err()

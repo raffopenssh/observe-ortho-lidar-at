@@ -125,6 +125,7 @@ Headers: `ETag` (sha256 of the touched files' digests + canonical query,
  "consistency": "consistent"}
 ```
 
+* `roughness` = local std of the SURFACE model (canopy under trees), not ground; `tri` is ground. See `docs/height-mosaic.md`.
 * Decoded exactly from `ne_h3.OBS_FIELDS` with `OBS_UNITS` (255 / −128 /
   65535 → `null`). `cover` = `obs_lu[9]`/255 in `ne_h3.GROUPS` order
   (geb = buildings, bau = construction & parking, acker = cropland, gruen =

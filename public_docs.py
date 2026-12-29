@@ -231,7 +231,8 @@ generation — revalidate on ETag and re-baseline from manifest_generation.
     bld_h_max bld_h_p50 bld_h_top bld_area_sum struct_h_max canopy_h_p90 canopy_h_p50 canopy_h_top canopy_h_top_ok tree_hh tree_hh_high
     (u16 × 12 = apices per 5 m height band summed over the children: band 0 = 3–5 m, k = 5k–5(k+1) m, 11 = 55 m+;
     header.tree_hh_bands; sums to the exact tree_n; tree_hh_high = the part of it with an unreliable height, canopy_h_top_ok =
-    the top without it, see /docs/method) (u32 = count/
+    the top without it, see /docs/method; roughness = local std of the SURFACE model, so canopy roughness under trees, not ground:
+    tri is the ground) (u32 = count/
     area sums). No fields= → the whole table (pre-gzipped); fields= → a cached slice. Headers: ETag
     "n-r<res>-<gen>-<fields>", X-Cells-Gen (key your copy on it; rebuilt only when the corpus changed),
     X-Cells-Epoch, X-Cells-Built, Cache-Control max-age 86400. format=json (or meta=1) → build meta {gen, epoch,
@@ -755,6 +756,14 @@ Tree height risk (rule {_ts.RULE_ID}). Three fields per tree on /api/v1/trees/bb
   slope_p90 the row already carries; /api/v1/trees/slope-risk gives the thresholds and the few measured trees that differ
   (/api/v1/cells JSON has it as trees.h_risk, from cell_slope alone). Set a report (source auto-slope) right with POST /api/v1/flags.
   Age is a different matter: a tree can be right for its flight year (als_year on each tree) and be gone today.
+Height mosaic (/api/v1/trees/mosaic): Height mosaic shows whether tall and short trees stand side by side or neighbours are
+  equally tall. It describes the structure of a forest, not its age. It is computed from the detected trees, so it depends on
+  how well the laser flight resolved them. Checked in a pilot on 24 places at borders between flight years, comparing forest of
+  the same altitude (within 100 m) and stand height (within 2 m) up to 500 m on either side: no general step (median difference
+  0.10 on the log2 scale, 0.19 along random lines; signed mean -0.01). Exception: at two 2011 / 2015 borders near Vienna the
+  value changes by a factor of 2 to 3 right at the flight line, together with the number of detected trees. That is probably the
+  survey, and the denser side is 2015 at one border and 2011 at the other, so the year alone does not tell which side reads high.
+  Nothing is corrected; als_year is published beside the value. Compare across a flight border with care.
 What we do not have: field-measured ground truth. The classifier was trained on labels from the cadastre
 land-use map, OpenStreetMap and INVEKOS field parcels, and no accuracy figure per class is published.
 Stage: alpha. Report errors per cell, point or municipality with POST /api/v1/flags; reports are public.
@@ -875,6 +884,30 @@ GET|POST /api/v1/trees/hexes                 tree columns per H3 hexagon (res 5.
       bands, trees_total, h_sum_total, high_risk_total, bands_saturated}}. ETag + X-Stands-Gen (= X-Cells-Gen of /cells/national
       of the same build: bands == tree_hh − tree_hh_high there, row for row); If-None-Match → 304; rebuilt once a day.
       res=10 is not offered as one body (55 MB) — use the JSON form per area.
+
+GET|POST /api/v1/trees/mosaic                height mosaic (Höhenmosaik) + stand height, per ~8 ha of forest
+    Height mosaic shows whether tall and short trees stand side by side or neighbours are equally tall.
+    It describes the structure of a forest, not its age.
+      mosaic    = semivariance of tree heights between trees < 8 m apart / variance of all heights in the stand.
+                  Near 0: neighbours are alike (even stand, or separate blocks of equal height). Near 1: a neighbour
+                  differs as much as any other tree of the stand. No unit, no training data, no classes, no score.
+      stand_h_m = 95th percentile of the tree heights (0.5 m bins) minus the median height error at that slope, m
+      als_year  = laser flight year at the cell. Detected trees depend on the flight, so compare places with their year in view
+                  (what was measured across flight borders: /api/v1/docs/method).
+    Trees = the default /trees/bbox set, h ≥ 3 m, each apex once, without h_risk high. One value per H3 res-11 cell
+    (~50 m apart) from the cell + 3 rings (37 cells, ~8 ha), so neighbouring values share most of their trees.
+    No value (null / no row, never 0) with fewer than 100 trees or 40 pairs, 30 % or more h_risk-high trees, mean slope_p90 ≥ 55°,
+    stand_h < 6 m, less than 60 % of the window wooded (cells with canopy ≥ 10 %) or mean canopy < 30 %.
+    /trees/mosaic?[res=11|10|9|8][&format=json|bin] + AREA (h3 | bbox | kg | state | POSTed geometry, as for /trees/hexes;
+      ≤ 20,000 hexagons as json, ≤ 250,000 as bin). bbox / geometry = hexagon centre inside.
+      res 11: {{hex_res, count, columns{{h3[], mosaic[], stand_h_m[], als_year[]}}, gen, built_at}}
+      res 8–10: columns{{h3[], share[], mosaic_log2[], stand_h_m[], als_year[]}}: share of the res-11 children with a value,
+        mean of log2(max(mosaic, 0.02)) over them (typical ratio = 2^mosaic_log2), mean stand_h, newest flight year.
+    /trees/mosaic?res=8|9|10&format=bin      ALL of Austria in one body, NEX1 like /trees/hexes (ids delta_u64):
+        share u8 /254 · mosaic_log2 i8 × 0.05 · stand_h u8 × 0.25 m · als_year u8 + 2000 (0 = unknown)
+      format=bin with an area at res 11: mosaic u8 × 0.01 (cap 2.50) · stand_h u8 × 0.25 m (cap 63.5) · als_year u8 + 2000 (255 = unknown)
+    ETag + X-Mosaic-Gen (= gen of /cells/national and /trees/hexes from the same build); If-None-Match → 304.
+    /api/v1/cells/<res-12 id> carries the value of the res-11 cell around it: height_mosaic{{mosaic, stand_h_m, als_year, cell}}.
 
 GET /api/v1/trees/bbox?bbox=…[&min_height=3][&max_height=…][&limit=2000][&realistic=1][&include_high_risk=1][&objects=trees|structures][&types=…][&format=json|geojson|columns][&fields=…]
     Tree apices, tallest first, from the NE cells corpus (EVERY apex h ≥ 3 m — a full inventory,
@@ -1235,6 +1268,7 @@ GET /api/v1/cells?lon=15.0857&amp;lat=47.0665&amp;k=1</pre>
 <tr><td>Everything about a bbox / point</td><td><code>/api/v1/landscape?bbox=</code> (alias <code>/context</code>)</td></tr>
 <tr><td>Realistic tall trees</td><td><code>/api/v1/trees/bbox?bbox=</code></td></tr>
 <tr><td>Densest / tallest tree stands; tree summary of any H3 cell set or polygon</td><td><code>/api/v1/trees/stands</code>, <code>/trees/summary</code>, <code>/trees/hexes</code></td></tr>
+<tr><td>Height mosaic: do tall and short trees stand side by side? (forest structure, not age)</td><td><code>/api/v1/trees/mosaic</code></td></tr>
 <tr><td>How many trees (Austria: @@TREES@@ apices ≥ 3 m, by height band / elevation / state)</td><td><code>/api/v1/trees/stats</code></td></tr>
 <tr><td>Towers, masts, wind turbines</td><td><code>/api/v1/landmarks/bbox?bbox=</code></td></tr>
 <tr><td>Measured building heights</td><td><code>/api/v1/buildings/bbox?bbox=</code></td></tr>
@@ -1250,7 +1284,7 @@ GET /api/v1/cells?lon=15.0857&amp;lat=47.0665&amp;k=1</pre>
 groups (<code>geb bau acker gruen wald wasser verkehr alpen sonst</code>), structure cover and count, LiDAR
 heights (mean / p90 / max), tree count, tallest tree and canopy share, NDVI mean + seasonal amplitude and a
 phenology class, height and ground change between ALS years, Hansen forest-loss year, terrain (elevation,
-slope, aspect, roughness, TRI, TPI) and a consistency verdict against the statistical
+slope, aspect, surface roughness, TRI, TPI) and a consistency verdict against the statistical
 land-use layer for the same cell. On top of that: every tree apex
 ≥ 3 m and every segmented structure with its LiDAR height, positioned inside the cell.
 Cell ids follow the shared NE cells contract (ne-cells-2), so an observed and a statistical layer

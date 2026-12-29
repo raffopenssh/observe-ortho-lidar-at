@@ -88,7 +88,7 @@ _f('verdict', 'u16', 'count per class (header.verdicts order)', None,
 _f('elev_mean', 'u16', 'm a.s.l.', U16_UNK, 'mean of the children\'s cell-mean elevation', 'mean')
 _f('slope_mean', 'u8', 'deg', U8_UNK, 'mean of the children\'s cell-mean slope', 'mean')
 _f('slope_p90', 'u8', 'deg', U8_UNK, 'mean of the children\'s p90 slope', 'mean')
-_f('roughness', 'u8', 'm ×10', U8_UNK, 'mean DSM local std', 'mean')
+_f('roughness', 'u8', 'm ×10', U8_UNK, 'mean local std of the SURFACE model (DSM, 3 m window, per segment): canopy roughness under trees, not ground — for the ground use tri', 'mean')
 _f('tri', 'u8', 'm ×10', U8_UNK, 'mean terrain ruggedness index', 'mean')
 _f('tpi', 'i8', 'm ×4', -128, 'mean topographic position index', 'mean')
 # --- heights / vegetation (observation rows) ------------------------------
@@ -172,6 +172,7 @@ class Acc:
         self.parts: list[dict] = []
         self.cells = 0
         self.stands = None           # tree_stands.StandAcc: res-10 tree sums from the same apices
+        self.mosaic = None           # height_mosaic.MosaicAcc: res-11 height / pair sums from the same apices
 
     def add_table(self, t: ca.Table) -> None:
         n = len(t)
@@ -254,6 +255,8 @@ class Acc:
             if high.any():
                 out['tree_hh_high'] = np.bincount((inv[ci] * TREE_HH_BANDS + band)[high], minlength=m * TREE_HH_BANDS).reshape(m, TREE_HH_BANDS).astype(np.int64)
                 top = np.zeros(m); np.maximum.at(top, inv[ci][~high], h[~high]); out['canopy_h_top_ok'] = top
+        if self.mosaic is not None:                  # also without a tree: slope and crown cover count in the window
+            self.mosaic.add(t, ci, words, high if words.size else np.zeros(0, bool))
         self.parts.append(out)
 
     def reduce(self) -> dict:
@@ -624,9 +627,12 @@ def _worker_init() -> None:
     _worker_ready = True
 
 
-def compute_unit(u: dict, d: Path | None = None) -> dict:
-    """Read one unit's chunks as served, reduce, store.  Runs in a worker process."""
+def compute_unit(u: dict, d: Path | None = None, mosaic_d: Path | None = None) -> dict:
+    """Read one unit's chunks as served, reduce, store.  Runs in a worker process.  ``u['need']`` = which partials
+    to compute from this one read: 'nat' (res-9 + stands), 'mosaic' (height_mosaic)."""
+    import height_mosaic
     import tree_stands
+    need = u.get('need', ('nat',))
     _worker_init()
     t0 = time.time()
     ca._tree_qa.sync()
@@ -640,6 +646,9 @@ def compute_unit(u: dict, d: Path | None = None) -> dict:
 
     ok = live()
     acc = Acc(9); acc.stands = tree_stands.StandAcc()
+    mos = height_mosaic.MosaicAcc() if 'mosaic' in need else None
+    if 'nat' in need:
+        acc.mosaic = mos
     chunks: list = []
     if u['kind'] == 'k':
         kg = u['kg']
@@ -662,13 +671,22 @@ def compute_unit(u: dict, d: Path | None = None) -> dict:
                     log.warning('national: chunk %s/%x unreadable: %s', kg, r10, e)
     else:
         chunks, _h = ca.chunks_for_r10(u['r10s'])
+    cells = 0
     if chunks:
-        acc.add_table(ca.gather(chunks, None))
+        t = ca.gather(chunks, None); cells = len(t)
+        if 'nat' in need:
+            acc.add_table(t)
+        elif cells:
+            ci, words = t.gather_trees()
+            mos.add(t, ci, words, tree_slope.high_table(t, ci, words))
     red = acc.parts[0] if acc.parts else None
     stand = acc.stands.parts[0] if acc.stands.parts else None
     ok = ok and live()
-    _save_unit(u['id'], u['sig'] if ok else 'stale', red, stand, d)
-    return {'id': u['id'], 'ok': ok, 'chunks': len(chunks), 'cells': acc.cells, 'planned': u['chunks'],
+    if 'nat' in need:
+        _save_unit(u['id'], u['sig'] if ok else 'stale', red, stand, d)
+    if mos is not None:
+        height_mosaic.save_part(u['id'], height_mosaic.unit_sig(u) if ok else 'stale', mos.part, mosaic_d)
+    return {'id': u['id'], 'ok': ok, 'chunks': len(chunks), 'cells': cells, 'planned': u['chunks'],
             's': round(time.time() - t0, 2)}
 
 
@@ -749,6 +767,8 @@ def progress_line(d: dict | None) -> str:
             s += f" ({100.0 * d.get('chunks_done', 0) / d['chunks_todo']:.1f}%) @{d.get('chunks_per_s', 0)}/s eta {_hms(d.get('eta_s'))}"
     if d.get('merge_done') is not None:
         s += f", merge {d['merge_done']}/{d.get('merge_total')}"
+    if d.get('mosaic_done') is not None:
+        s += f", mosaic blocks {d['mosaic_done']}/{d.get('mosaic_total')}"
     s += f", elapsed {_hms(d.get('elapsed_s'))}, jobs {d.get('jobs')}, rss {d.get('rss_mb', 0)} MB"
     if d.get('round', 1) > 1:
         s += f", round {d['round']}"
@@ -781,7 +801,8 @@ def text_line() -> str:
             f"{m.get('units_built', '-')} of {m.get('units', '-')} units rebuilt in {_hms(m.get('build_s'))}); last run: {progress_line(p)}")
 
 
-def run_units(todo: list[dict], prog: Progress | None = None, jobs: int | None = None, d: Path | None = None) -> dict:
+def run_units(todo: list[dict], prog: Progress | None = None, jobs: int | None = None, d: Path | None = None,
+              mosaic_d: Path | None = None) -> dict:
     """Compute + store *todo* (largest first, so the tail is short); → {'done', 'stale', 'chunks', 'cells'}."""
     jobs = JOBS if jobs is None else jobs
     todo = sorted(todo, key=lambda u: -u['chunks'])
@@ -795,7 +816,7 @@ def run_units(todo: list[dict], prog: Progress | None = None, jobs: int | None =
 
     if jobs <= 1 or len(todo) < 4:
         for u in todo:
-            note(compute_unit(u, d))
+            note(compute_unit(u, d, mosaic_d))
         return st
     import multiprocessing as mp
     from concurrent.futures import ProcessPoolExecutor, FIRST_COMPLETED, wait
@@ -807,13 +828,26 @@ def run_units(todo: list[dict], prog: Progress | None = None, jobs: int | None =
                 u = next(it, None)
                 if u is None:
                     break
-                pend.add(ex.submit(compute_unit, u, d))
+                pend.add(ex.submit(compute_unit, u, d, mosaic_d))
             if not pend:
                 break
             fin, pend = wait(pend, return_when=FIRST_COMPLETED)
             for f in fin:
                 note(f.result())
     return st
+
+
+def todo_units(units: list[dict]) -> list[dict]:
+    """Units with a missing / outdated partial, each with ``need`` = what to compute from its one read.  Enabling
+    the height mosaic adds its parts without touching the res-9 / stand partials on disk."""
+    import height_mosaic
+    hm = height_mosaic.enabled(); out = []
+    for u in units:
+        need = (() if _unit_sig(u['id']) == u['sig'] else ('nat',)) + \
+               (('mosaic',) if hm and height_mosaic.part_sig(u['id']) != height_mosaic.unit_sig(u) else ())
+        if need:
+            out.append(dict(u, need=need))
+    return out
 
 
 def merge_units(units: list[dict], prog: Progress | None = None, d: Path | None = None):
@@ -887,6 +921,7 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
     """``force`` = build even when the generation is current / the drift is minor (units whose
     signature is unchanged are still reused — delete ``parts/`` for a from-scratch pass)."""
     import fcntl
+    import height_mosaic
     import tree_stands
     t0 = time.time()
     NAT_DIR.mkdir(parents=True, exist_ok=True)
@@ -906,6 +941,10 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
     have = all((NAT_DIR / f'r{r}.nex.gz').exists() for r in RESES)
     sm = tree_stands.read_meta()         # the res-10 stand store must be of this very build
     have = have and bool(sm and meta and sm.get('algo') == tree_stands.ALGO and sm.get('gen') == meta.get('gen'))
+    with_mosaic = height_mosaic.enabled()
+    if with_mosaic:                      # likewise the height mosaic, once switched on
+        mm = height_mosaic.read_meta()
+        have = have and bool(mm and mm.get('algo') == height_mosaic.ALGO and mm.get('gen') == meta.get('gen'))
     prog = Progress(verbose=verbose)
     if jobs is not None:
         prog.d['jobs'] = jobs
@@ -926,7 +965,7 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
             files = ca._files()
             ca._tree_qa.sync(); tq_sig = ca._tree_qa.corpus_sig(); gen = current_gen()
             units = plan(files)
-            todo = [u for u in units if _unit_sig(u['id']) != u['sig']]
+            todo = todo_units(units)
             prog.set(force=True, state='units' if todo else 'merge', round=rnd, gen=gen, units_total=len(units),
                      units_cached=len(units) - len(todo), units_todo=len(todo), units_done=0,
                      chunks_todo=sum(u['chunks'] for u in todo), chunks_done=0, units_started=round(time.time(), 1))
@@ -977,6 +1016,13 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
                 except Exception as e:  # noqa: BLE001 — never lose the national table over the add-on
                     log.warning('national: tree stand store not written: %s', e)
                 del val
+        if with_mosaic:
+            prog.set(force=True, state='mosaic')
+            try:                                # height mosaic: same units, same apices, same gen
+                mm = height_mosaic.build_store(units, gen, built_at, prog=prog)
+                out_meta['mosaic'] = {k: mm[k] for k in ('rows', 'blocks_built', 'bytes', 'build_s')}
+            except Exception as e:  # noqa: BLE001 — never lose the national table over the add-on
+                log.warning('national: height mosaic not written: %s', e)
         # publish: table files, then meta (readers key on meta.gen; the stand store is already in place)
         for res in RESES:
             p = NAT_DIR / f'r{res}.nex.gz'; tmp = p.with_suffix('.tmp')
@@ -988,6 +1034,8 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
             if f'-{gen}-' not in p.name:
                 p.unlink(missing_ok=True)
         out_meta['parts_pruned'] = _prune_parts({u['id'] for u in units})
+        if with_mosaic:
+            _prune_parts({u['id'] for u in units}, height_mosaic.parts_dir())
         log.info('national: built gen %s in %.0fs (%s; %d of %d units rebuilt)', gen, out_meta['build_s'],
                  out_meta['rows'], built, len(units))
         prog.set(force=True, state='done', gen=gen)
@@ -1115,7 +1163,7 @@ if __name__ == '__main__':
         print(json.dumps({'progress': read_progress(), 'meta': {k: v for k, v in (read_meta() or {}).items() if k != 'fields'}}, indent=1))
     elif a.plan:
         ca._tree_qa.sync()
-        us = plan(); todo = [u for u in us if _unit_sig(u['id']) != u['sig']]
+        us = plan(); todo = todo_units(us)
         print(json.dumps({'units': len(us), 'todo': len(todo), 'chunks_todo': sum(u['chunks'] for u in todo),
                           'chunks': sum(u['chunks'] for u in us), 'first': [u['id'] for u in todo[:20]]}, indent=1))
     elif a.build:

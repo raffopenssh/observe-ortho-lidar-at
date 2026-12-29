@@ -160,7 +160,8 @@ UNITS = {
     'elev_m': 'm a.s.l. (columns: u16, 65535 = null)',
     'slope/slope_p90': 'degrees (columns: u8, 255 = null)',
     'aspect': 'dominant aspect N NE E SE S SW W NW flat (columns: 0..8, 255 = null)',
-    'roughness': 'DSM local std, m (columns: u8 /10, 255 = null)',
+    'roughness': 'local std of the SURFACE model (DSM incl. canopy and roofs), m: under trees it is canopy roughness, not ground; '
+                 'for the ground use tri (columns: u8 /10, 255 = null)',
     'tri': 'terrain ruggedness index, m (columns: u8 /10, 255 = null)',
     'tpi': 'topographic position index r=5, m (columns: i8 ×0.25, −128 = null)',
     'forest_loss_year': 'Hansen GFC loss year or null (columns: 0 none, else year−2000, 255 = null)',
@@ -2258,8 +2259,13 @@ def cell_one(h):
     rows = table_json(t, decode_obs(t.obs), layers=LAYERS, centres=True)
     d = rows[0]
     d['meta'] = _meta(meta, 1, RES, LAYERS, t)
+    # height mosaic of the res-11 cell around it (height_mosaic.py); its own build generation goes into the ETag
+    import height_mosaic
+    hm = height_mosaic.cell(cid); ex = ''
+    if hm is not None:
+        d['height_mosaic'] = hm; ex = json.dumps(hm, sort_keys=True)
     if not _flag('flags'):
-        return _resp(d, etag=_etag(hdrs), partial=bool(meta.get('partial')))
+        return _resp(d, etag=_etag(hdrs, ex), partial=bool(meta.get('partial')))
     # public "looks wrong" reports on this cell (public_flags.py); one indexed lookup.
     # Short max-age + tally in the ETag so the card refreshes after a new report.
     try:
@@ -2267,7 +2273,7 @@ def cell_one(h):
         d['flags'] = public_flags.tally_for_cell(cid)
     except Exception:  # noqa: BLE001
         d['flags'] = None
-    r = _resp(d, etag=_etag(hdrs, json.dumps(d['flags'], sort_keys=True)), partial=bool(meta.get('partial')))
+    r = _resp(d, etag=_etag(hdrs, json.dumps(d['flags'], sort_keys=True) + ex), partial=bool(meta.get('partial')))
     if r.status_code == 200:
         r.headers['Cache-Control'] = 'public, max-age=60'
     return r

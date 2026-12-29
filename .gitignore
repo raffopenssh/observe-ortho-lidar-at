@@ -75,3 +75,4 @@ data/zenodo_verify/
 data/public_req.jsonl*
 data/body_cache/
 data/.public_recycle
+data/height_mosaic_enabled
