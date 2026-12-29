@@ -31,9 +31,15 @@ OFF by default: the daily `cells-national` timer would otherwise start the first
     python3 tests/test_height_mosaic.py      # no corpus needed
 
 Enabling does not rebuild the national parts, but the first run must read every chunk once.
-Measured on 2 cores, small samples: ~1.3 us per tree on top of the chunk read (~10 us per tree), windows ~0.1 s per res-6
-block, parts 1.2 bytes per tree, store ~4 bytes per row. Scaled to 540 M trees (not measured): 1.5 to 2 core-hours,
-5 to 10 min for the windows, ~650 MB parts, up to ~80 MB served.
+Measured, first national run 2026-12-29 (2 cores, `batch.slice`, gen 6625f1fa; 10 288 units, 6 263 835 chunks, 548.7 M trees):
+* Time: 1 h 10 min wall, 1 h 58 min CPU. Chunk pass 62 min; the whole build without the mosaic took
+  66 min the day before, so the cost inside the pass is within run-to-run noise. Windows and
+  store 392 s for 2 576 res-6 blocks (0.15 s per block).
+* Disk: parts 608 MB (1.11 bytes per tree), store 59.1 MB for 15 602 057 res-11 rows (3.8 bytes per row, hex8|9|10 included).
+* Memory: process RSS up to 1.2 GB (largest units, first 10 min), 0.7 to 1.0 GB at merge and windows. The cgroup sat at
+  `MemoryHigh` (2000M) for much of the chunk pass, page cache included; `MemoryMax` (2500M) was not reached, no OOM.
+* The national table came out identical (all 37 columns of r8 and r9, byte for byte). A second run is skipped in < 1 s.
+* 207 rows serve `mosaic` 0.00: measured values below 0.005, not missing ones. Cells without a value have no row.
 
 ## Check 1: reference numbers
 All 8 reference cells agree: mosaic within 0.013, stand_h within 0.04 m, n within 1 %. Pair counts are 1 to 5 % lower
