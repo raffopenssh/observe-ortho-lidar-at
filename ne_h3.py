@@ -81,7 +81,7 @@ OBS_UNITS = {"h_mean/h_p90/h_max/tree_h_max": "0.5 m (255 nodata)", "crown_frac"
              "flight_years": f"bit i = ALS {2020}+i",
              "elev_mean": "m a.s.l. u16 (65535 nodata)", "slope_mean/slope_p90": "deg (255 nodata)",
              "aspect_dom": "0=N 1=NE 2=E 3=SE 4=S 5=SW 6=W 7=NW 8=flat (255 nodata)",
-             "roughness": "DSM local std *10 (255 nodata)",
+             "roughness": "surface model (DSM incl. canopy) local std *10 (255 nodata); not ground, see tri",
              "tri": "terrain ruggedness index (mean |dz| to neighbours) m *10 (255 nodata)",
              "tpi": "topographic position index (r=5) m *4 i8 (-128 nodata)",
              "dtm_change": "terrain change newest-oldest, 0.25 m i8 (-128 nodata)",
