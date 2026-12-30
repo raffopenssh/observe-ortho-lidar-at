@@ -19,6 +19,7 @@ data/austria_processor/kg_strikes.json
 data/austria_processor/failure_counts.json
 data/github_token
 data/tile_cache/
+data/hillshade_pyramid/
 data/austria_processor/vct_pilot.jsonl
 data/austria_processor/vct_fleet.json
 data/ne_tooling_last.json

@@ -21,6 +21,9 @@ more importantly — keep a tile flood from taking the public host down
 ``X-Resolution-M: 25``) — at z17 it is smooth, but every pixel is real relief.
 204 when no indexed KG with grid25 intersects the tile (or all nodata).
 
+Hillshade z 7-9 are never rendered here: ``hillshade_pyramid`` prebuilds them
+from the z 10 tiles and ``_pyramid_resp`` only reads the files.
+
 nDSM tiles are NOT available: grid25 carries DTM + slope + canopy fraction
 only; a 1 m nDSM raster per KG lives in the full GPKG (hundreds of MB) and is
 out of the primary's disk/bandwidth budget → ``/tiles/ndsm/…`` answers 501.
@@ -39,6 +42,7 @@ from pathlib import Path
 import numpy as np
 from flask import Blueprint, Response, jsonify, request
 
+import hillshade_pyramid as pyramid
 import mem_lru
 import service_guard as sg
 
@@ -46,7 +50,7 @@ log = logging.getLogger(__name__)
 bp = Blueprint('hillshade_tiles', __name__)
 
 TILE = 256
-ZMIN, ZMAX = 10, 17
+ZMIN, ZMAX = 10, 17      # rendered here; hillshade z 7-9 are prebuilt files (hillshade_pyramid)
 # decoded grid25 blocks are ~320 KB each (elev+slope float32 on a ~200×200 grid);
 # split KGs hold several per parent → budget bytes, not entries.
 _grid_cache = mem_lru.ByteLRU('hillshade_grids', 96, env='HILLSHADE_GRID_MB')
@@ -418,9 +422,13 @@ def _render_cached(z, x, y, kind, kgs, key) -> bytes:
             ev.set()
 
 
+def _zmin(kind):
+    return pyramid.ZMIN if kind == 'hillshade' else ZMIN
+
+
 def _tile_resp(z, x, y, kind):
     if not (ZMIN <= z <= ZMAX):
-        return jsonify({'error': f'z must be {ZMIN}..{ZMAX}'}), 400
+        return jsonify({'error': f'z must be {_zmin(kind)}..{ZMAX}'}), 400
     if not (0 <= x < 2 ** z and 0 <= y < 2 ** z):
         return jsonify({'error': 'tile out of range'}), 400
     sg.WATCHDOG.check()
@@ -455,9 +463,41 @@ def _tile_resp(z, x, y, kind):
     except Exception as e:  # noqa: BLE001
         log.exception('tile %s/%d/%d/%d', kind, z, x, y)
         return jsonify({'error': str(e)}), 500
+    return _png_resp(png, src, t0, tileset_version())
+
+
+def _pyramid_resp(z, x, y):
+    """Prebuilt z 7-9: file read only.  A build of an older tileset version stays
+    up until the next one is published, but is not cacheable as immutable; no
+    build at all → 503."""
+    if not (0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        return jsonify({'error': 'tile out of range'}), 400
+    t0 = time.monotonic()
+    png = None
+    doc = pyramid.current()
+    if doc is not None:
+        key = f'pyramid/{doc["build"]}/{z}/{x}/{y}'
+        hit = _png_cache.get(key)
+        try:
+            png = hit[0] if hit is not None else pyramid.read(doc, z, x, y)
+        except OSError as e:
+            log.warning('hillshade pyramid %d/%d/%d: %s', z, x, y, e)
+        if png and hit is None:
+            _png_cache.put(key, (png,))
+    if png is None:
+        r = jsonify({'error': 'not_built', 'detail': f'z {pyramid.ZMIN}-{ZMIN - 1} tiles are prebuilt and not ready yet'})
+        r.status_code = 503
+        r.headers['Retry-After'] = '300'
+        r.headers['Cache-Control'] = 'no-store'
+        return r
+    return _png_resp(png, 'prebuilt', t0, doc['version'], stale=doc['version'] != tileset_version())
+
+
+def _png_resp(png, src, t0, version, stale=False):
     etag = '"' + hashlib.blake2b(png, digest_size=8).hexdigest() + '"'
-    common = {'Cache-Control': 'public, max-age=31536000, immutable', 'X-Resolution-M': '25',
-              'X-Tileset-Version': tileset_version(), 'X-Native-Maxzoom': str(NATIVE_MAXZOOM),
+    common = {'Cache-Control': 'public, max-age=300' if stale else 'public, max-age=31536000, immutable',
+              'X-Resolution-M': '25',
+              'X-Tileset-Version': version, 'X-Native-Maxzoom': str(NATIVE_MAXZOOM),
               'Access-Control-Allow-Origin': '*', 'ETag': etag, 'X-Tile-Source': src,
               'X-Tile-Ms': f'{(time.monotonic() - t0) * 1000:.0f}'}
     if request.headers.get('If-None-Match') == etag:
@@ -473,6 +513,8 @@ def _tile_resp(z, x, y, kind):
 
 @bp.route('/tiles/hillshade/<int:z>/<int:x>/<int:y>.png')
 def hillshade_tile(z, x, y):
+    if pyramid.ZMIN <= z < ZMIN:
+        return _pyramid_resp(z, x, y)
     return _tile_resp(z, x, y, 'hillshade')
 
 
@@ -501,7 +543,7 @@ def _tilejson(kind):
     d = {'tilejson': '3.0.0', 'name': f'srtm-lidar-at {kind}', 'scheme': 'xyz', 'format': 'png',
          'version': tileset_version(),
          'tiles': [f'{base}/tiles/{kind}/{{z}}/{{x}}/{{y}}.png'],
-         'minzoom': ZMIN, 'maxzoom': ZMAX,
+         'minzoom': _zmin(kind), 'maxzoom': ZMAX,
          'native_resolution_m': NATIVE_RES_M, 'native_maxzoom': NATIVE_MAXZOOM,
          'oversampling': f'z > {NATIVE_MAXZOOM} is the {NATIVE_RES_M} m DTM interpolated (Catmull-Rom) '
                          'to the tile lattice before shading — smooth, no extra detail',
@@ -512,6 +554,10 @@ def _tilejson(kind):
     if kind == 'hillshade':
         d['encoding'] = {'flat': FLAT_GREY, 'lit': f'> {FLAT_GREY}', 'shaded': f'< {FLAT_GREY}',
                          'light': 'azimuth 315°, altitude 45°'}
+        doc = pyramid.current()
+        d['low_zooms'] = {'z': [pyramid.ZMIN, ZMIN - 1], 'source': f'area mean of the z {ZMIN} tiles, prebuilt',
+                          'contrast_gain': {str(z): g for z, g in sorted(pyramid.GAIN.items())},
+                          'version': doc and doc['version'], 'built_at': doc and doc['built_at']}
     try:    # last country-wide seam regression run (tools/hillshade_seam_check.py)
         import json as _json
         rep = _json.loads((Path(__file__).resolve().parent / 'data' / 'hillshade_seam_report.json').read_text())

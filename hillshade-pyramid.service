@@ -1,0 +1,14 @@
+[Unit]
+Description=srtm-lidar-at: prebuild hillshade tiles z 7-9 from the z 10 tiles (hillshade_pyramid.py --build; no-op while current)
+After=network.target
+
+[Service]
+Type=oneshot
+User=exedev
+WorkingDirectory=/home/exedev/srtm-lidar
+ExecStart=/usr/bin/python3 hillshade_pyramid.py --build
+Slice=batch.slice
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=2500M
+TimeoutStartSec=2h

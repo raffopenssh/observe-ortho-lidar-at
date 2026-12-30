@@ -1,0 +1,10 @@
+[Unit]
+Description=quarter-hourly hillshade z 7-9 prebuild (seconds while the tileset version and KG ingests are unchanged)
+
+[Timer]
+OnCalendar=*:7/15
+RandomizedDelaySec=1m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

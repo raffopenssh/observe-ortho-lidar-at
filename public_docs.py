@@ -983,7 +983,7 @@ GET /api/v1/heightfield?bbox=…[&cell=25][&landcover=1]
     landcover:[[class code]] + landcover_legend when asked}}. cell ≥ 25 (the native grid),
     ≤ 250 000 cells per call. 404 + ready:false where no product ≥ 2.1 grid exists yet.
 GET /tiles/hillshade/{{z}}/{{x}}/{{y}}.png  ·  GET /tiles/slope/{{z}}/{{x}}/{{y}}.png
-    256 px XYZ tiles, z 10–17, rendered from the 25 m DTM grid (X-Resolution-M: 25).
+    256 px XYZ tiles, hillshade z 7–17, slope z 10–17, rendered from the 25 m DTM grid (X-Resolution-M: 25).
     204 = no data in this tile. Cache-Control 1 year, immutable, strong ETag (send
     If-None-Match → 304) — cache them. X-Tile-Source: hit|render.
     Metadata: GET /tiles/hillshade.json (TileJSON: version, maxzoom, native_maxzoom,
@@ -999,7 +999,11 @@ GET /tiles/hillshade/{{z}}/{{x}}/{{y}}.png  ·  GET /tiles/slope/{{z}}/{{x}}/{{y
     renderer itself answers 503 + Retry-After when saturated. Clients MUST honour
     Retry-After (exponential back-off from it), keep ≤ 8 tile requests in flight,
     and never pre-fetch whole pyramids — fetch what a viewport needs, when it needs it.
-    Low zooms (z10–11) span many KGs and are the most expensive renders.
+    Hillshade z 7–9 are prebuilt (X-Tile-Source: prebuilt, no render budget): area mean
+    of the z 10 tiles with the contrast around flat restored; same contract. For a
+    few minutes after a version change they may still be the previous version (see
+    X-Tileset-Version) and then carry max-age=300; 503 + Retry-After = not built yet.
+    Low render zooms (z10–11) span many KGs and are the most expensive renders.
 Fair use (all routes): per client address ≈ 60 r/s sustained (burst ≈ 1800) and
     ≈ 28 requests in flight → 429 + Retry-After ({{error: rate_limited|too_many_in_flight}}).
     Far above what a tiling client needs; honour Retry-After and you will never notice.

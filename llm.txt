@@ -1151,7 +1151,7 @@ raster endpoint (10–60 s).
 #### Index-backed fast routes (also on the public tier :8100)
   GET /api/v1/trees/bbox      tree apices / structures in a bbox (NE corpus; format=columns&fields=, limit ≤ 100000,
                               strong per-KG-state ETag + Last-Modified, max-age 86400, 304 on If-None-Match)
-  GET /tiles/{hillshade|slope|ndsm}/{z}/{x}/{y}.png   z10-17 WebMercator, from the 25 m grid25 DTM; 204 = no data
+  GET /tiles/{hillshade|slope}/{z}/{x}/{y}.png   hillshade z7-17 (z7-9 prebuilt), slope z10-17, WebMercator, from the 25 m grid25 DTM; 204 = no data
   All CORS *, ETag, gzip, index-backed (never a KG JSON / GPKG read).
 
 #### GET /api/v1/kg/<kg_code>/segments

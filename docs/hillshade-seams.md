@@ -65,6 +65,24 @@ changes when the offsets change, so a no-op rebuild does not invalidate
 client tile caches. A failed unit = seams found (`systemctl status
 grid25-registration`, list in `data/hillshade_seam_report.json`).
 
+## Low zooms z 7-9 (2026-12-30)
+
+`hillshade_pyramid.py` prebuilds hillshade z 7, 8, 9 from the finished z 10
+tiles (never from a coarsened DEM): one area mean per output px over the
+opaque sources, opaque when ≥ half of them are, then
+`v = 180 + (mean − 180) × gain`, gain 1.2 / 1.4 / 1.6 for z 9 / 8 / 7, clamp
+1..255. z 7 gain by eye: 1.6 keeps the grey spread of z 8-10 (std 45 vs
+48 / 47 / 42), 2.0 crushes shaded slopes to black. Slope tiles stay z 10-17.
+
+* `hillshade-pyramid.timer` (primary, every 15 min, `batch.slice`) runs
+  `--build`: a no-op while tileset version and KG ingests are unchanged,
+  else all tiles go to `data/hillshade_pyramid/<build>/` and `current.json`
+  is swapped last. z 10 comes from the PNG disk cache or is rendered into it.
+* Web workers only read files. Build of an older version → still served,
+  `max-age=300`, `X-Tileset-Version` = its own; no build → 503.
+* Changed `GAIN` / `fold()` → bump `hillshade_tiles.RENDER_VERSION`.
+* `python3 hillshade_pyramid.py --status`, `python3 tests/test_hillshade_pyramid.py`.
+
 ## National mask (2026-11-21, tileset v5)
 
 Products are rectangles and BEV served — in places still serves — terrain
