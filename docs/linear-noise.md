@@ -39,7 +39,7 @@ The chain rule must skip parallel conductors and lines beside trees. The 1 m BEV
 The rule is in the module docstring: thin ridge, air below (11 x 11 m opening), continuous over 61 m, at most 30 % of the strip thin
 (thickets), and every stretch must stand out from the strips beside it. An apex is hidden when a wire pixel within 2 m reaches 60 % of its height.
 
-* **Built once, on a VM** (`--build`, BEV downloads only): 31,739 blocks of 1,024 m, 10,091 with wires, 25.5 M pixels, 24 MB
+* **Built once, on a VM** (`--build`, BEV downloads only): 31,739 blocks of 1,024 m, 10,091 with wires, 25.5 M pixels, 39 MB on disk (24 MB of data)
   (`data/wire_mask.sqlite`). The primary only compares its apices with it: no raster read, moved and new trees are covered.
   An incomplete store is ignored (`wire_mask.tag`), a new one makes every KG due in `ne_linear --backfill`.
 * **Safety check** on fake lines 100-150 m beside the real ones, 20 KGs never used for tuning: 0 of 30,213 trees hit; 19,089 of 32,933
