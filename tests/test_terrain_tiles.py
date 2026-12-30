@@ -57,6 +57,12 @@ def test_formats():
                 pal = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in X.COLOURS]); assert (q[..., :3][a] == pal[X.classify(h / 12)[a]]).all()
 
 
+def test_work_copy():
+    n = 2 * X.T; h = 500 + np.random.default_rng(1).normal(0, 3, (n, n)).cumsum(1); a = np.ones((n, n), bool); dm = np.round((h + 10000) * 10) / 10 - 10000
+    w, ok = X.unpack_cm(X.pack_cm(h, a, a), dm); assert ok.all() and abs(w - h).max() <= 0.00501
+    a[:300] = False; ok = np.ones((n, n), bool); ok[:100] = False; w, k = X.unpack_cm(X.pack_cm(h, a, ok)); assert (k == ok).all() and abs(w - h)[ok].max() <= 0.00501
+
+
 def test_unit_store_http():
     X._blocks = None
     try:
@@ -83,9 +89,9 @@ def test_unit_store_http():
             c.execute('INSERT INTO tile VALUES (?,?)', (X.tid(12, x, 1430), X.encode('height', h + dh, ok)))
         c.execute('INSERT INTO unit VALUES (?,1,2,1,1)', (X.tid(12, *U),)); c.execute('INSERT INTO meta VALUES ("units", "1")')
     c.close(); assert not X.status('height')['complete'] and X.low_zooms() == 5 and X.status('height')['complete'] and X.check('height')['ok']
-    a = q.get('/tiles/height/11/1107/715.png'); w, k = X.height_of(Image.open(io.BytesIO(a.data))); assert a.mimetype == 'image/png' and k[:256].all() and not k[256:].any()
+    a = q.get('/tiles/height/11/1107/715.webp'); w, k = X.height_of(Image.open(io.BytesIO(a.data))); assert a.mimetype == 'image/webp' and k[:256].all() and not k[256:].any()
     assert np.allclose(w[:256, :256], 700) and np.allclose(w[:256, 256:], 800); j = q.get('/tiles/height.json').get_json()
-    assert j['qgis_uri'].endswith('&interpretation=maptilerterrain') and '.png%3Fv' in j['qgis_uri'] and (j['minzoom'], j['maxzoom']) == (7, 13)
+    assert j['qgis_uri'].endswith('&interpretation=maptilerterrain') and '.webp%3Fv' in j['qgis_uri'] and j['tiles'] == j['tiles_webp'] and (j['minzoom'], j['maxzoom']) == (7, 13)
 
 
 if __name__ == '__main__':

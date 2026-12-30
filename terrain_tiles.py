@@ -43,9 +43,10 @@ MARGIN = R_MEAN + R_VAR + 3     # m
 Q_TRACES, SPEED = 45, 9         # AVIF; speed 9: 14 ms per tile at 10.6 KB, speed 6: 77 ms at 8.8 KB (40 tiles, 30 Dec 2026)
 SEA = 100_000                   # terrain-RGB of 0 m, under transparent pixels
 SRC_HEIGHT = 'DTM/2'            # 4 m overviews
+MIN_FREE = 8e9                  # bytes of disk: below it a build stops (and goes on at the next start)
 
 SETS = {
-    'height': {'algo': 'ht-1', 'z': (7, 13), 'ext': 'webp', 'tiles': 'png', 'qgis': 'png', 'title': 'terrain height',
+    'height': {'algo': 'ht-1', 'z': (7, 13), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'terrain height',
                'extra': {'encoding': 'mapbox', 'heights': {'formula': 'metres = -10000 + (R * 65536 + G * 256 + B) * 0.1', 'values': 'area means of the DTM; never resampled as colours',
                                                            'transparent': 'no height (colour under it means 0 m): test alpha first'}}},
     'slope-1m': {'algo': 'sl-1', 'z': (12, 16), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'slope 1 m',
@@ -238,10 +239,37 @@ def unit_1m(ux: int, uy: int, read=None) -> dict:
     return {'slope-1m': pyramid('slope-1m', S, A, ux, uy, 16), 'traces-1m': pyramid('traces-1m', G, A, ux, uy, 16)}
 
 
+def pack_cm(h: np.ndarray, a: np.ndarray, ok: np.ndarray) -> bytes:
+    """Work copy of the z 13 heights in 1 cm steps, for the shade of set ``hillshade``.  Wholly inside Austria only the last digit is kept,
+    the rest is in the height tiles; other units keep all, also the heights beyond the border (the shade needs a neighbour)."""
+    import zlib
+    cm = np.where(ok, np.round((np.where(ok, h, 0) + 10000) * 100), 0).astype(np.int64)
+    if a.all():
+        d = (cm - 10 * np.round((h + 10000) * 10).astype(np.int64) + 5).astype(np.uint8).ravel()         # 0..10
+        z = zlib.compressobj(6, zlib.DEFLATED, 15, 9, zlib.Z_HUFFMAN_ONLY); return b'd' + z.compress((d[::2] * 11 + d[1::2]).tobytes()) + z.flush()
+    d = np.diff(cm, axis=1, prepend=0); d = np.diff(d, axis=0, prepend=0).astype('<i4')
+    return b'f' + zlib.compress(d.view(np.uint8).reshape(-1, 4).T.tobytes(), 6)
+
+
+def unpack_cm(b: bytes, dm=None) -> tuple:
+    """(heights in m, ok).  ``dm``: the unit's 1024 x 1024 heights from the tiles, needed for kind 'd'."""
+    import zlib
+    n = 2 * T; q = np.frombuffer(zlib.decompress(b[1:]), np.uint8)
+    if b[:1] == b'd':
+        cm = np.round((dm + 10000) * 10).astype(np.int64) * 10 + np.stack([q // 11, q % 11], -1).reshape(n, n).astype(np.int64) - 5
+    else:
+        cm = np.ascontiguousarray(q.reshape(4, -1).T).view('<i4').reshape(n, n).astype(np.int64).cumsum(0).cumsum(1)
+    return cm / 100 - 10000, cm > 0
+
+
+def work_path() -> Path:
+    return db_path('height').with_name('height_z13_cm.sqlite')
+
+
 def unit_height(ux: int, uy: int, layer: str = SRC_HEIGHT, sub: int = 4) -> dict:
     """height z 13 and 12 of one unit: mean of sub x sub points per z 13 pixel, bilinear in the 4 m means."""
     import austria_mask
-    n = 2 * T * sub; z = 13 + int(math.log2(sub)); st = 4; R = _blocks(); H = np.zeros((2 * T, 2 * T)); A = np.zeros((2 * T, 2 * T), bool); q = 2 * T // st; w = n // T // st; jobs = []
+    n = 2 * T * sub; z = 13 + int(math.log2(sub)); st = 4; R = _blocks(); H = np.zeros((2 * T, 2 * T)); A = np.zeros((2 * T, 2 * T), bool); O = A.copy(); q = 2 * T // st; w = n // T // st; jobs = []
     for j in range(st):
         for i in range(st):
             E, N = grid(z, (ux << (z - ZU)) + i * w, (uy << (z - ZU)) + j * w, w); C = lambda a: a.reshape(q, sub, q, sub).mean((1, 3))      # noqa: E731
@@ -254,8 +282,8 @@ def unit_height(ux: int, uy: int, layer: str = SRC_HEIGHT, sub: int = 4) -> dict
     R.plan([(layer, b[3]) for b in jobs])
     for j, i, ins, box, E, N in jobs:
         v = R.points(layer, box, E, N, linear=True).reshape(q, sub, q, sub); g = np.isfinite(v); c = g.sum((1, 3)); s = np.s_[j * q:(j + 1) * q, i * q:(i + 1) * q]
-        A[s] = ins & (c * 2 >= sub * sub); H[s] = np.where(g, v, 0).sum((1, 3), dtype=np.float64) / np.maximum(c, 1)
-    return {'height': pyramid('height', np.where(A, H, 0), A, ux, uy, 13)}
+        O[s] = c * 2 >= sub * sub; A[s] = ins & O[s]; H[s] = np.where(g, v, 0).sum((1, 3), dtype=np.float64) / np.maximum(c, 1)
+    return {'height': pyramid('height', np.where(A, H, 0), A, ux, uy, 13), 'work': pack_cm(H, A, O)}
 
 
 def _job(names, group) -> list:
@@ -317,6 +345,9 @@ def build(names, workers: int = 2, only=None) -> dict:
     for c in db.values():
         with c:
             c.execute('INSERT OR REPLACE INTO meta VALUES ("dataset", ?)', (str(tile_index.DEFAULT_DATASET),)); c.execute('INSERT OR REPLACE INTO meta VALUES ("units", ?)', (str(len(al)),))
+    wk = None
+    if names == ('height',):
+        wk = sqlite3.connect(work_path(), timeout=60); wk.execute('CREATE TABLE IF NOT EXISTS unit (id INTEGER PRIMARY KEY, data BLOB NOT NULL)'); wk.commit()
     have = set.intersection(*({r[0] for r in c.execute('SELECT id FROM unit')} for c in db.values()))
     todo = sorted((u for u in want if tid(ZU, *u) not in have), key=morton); groups = {}
     for u in todo:
@@ -333,14 +364,17 @@ def build(names, workers: int = 2, only=None) -> dict:
                     bad += 1; print(f'unit {u}: {err}', flush=True)
                     continue
                 n += 1
+                if wk is not None:              # first: a unit marked as done always has its work copy
+                    with wk:
+                        wk.execute('INSERT OR REPLACE INTO unit VALUES (?,?)', (tid(ZU, *u), r['work']))
                 for k, c in db.items():
                     b = sum(len(d) for _, d in r[k]); size[k] += b
                     with c:
                         c.executemany('INSERT OR REPLACE INTO tile VALUES (?,?)', r[k]); c.execute('INSERT OR REPLACE INTO unit VALUES (?,?,?,?,?)', (tid(ZU, *u), int(time.time()), len(r[k]), b, sec))
                 el = time.time() - t0
                 print(f'{time.strftime("%F %T")} {n}/{len(todo)} unit {u} in {sec} s; total {" ".join(f"{k} {v / 1e6:.0f} MB" for k, v in size.items())}, {el / 3600:.1f} h, about {el / n * (len(todo) - n) / 3600:.1f} h left', flush=True)
-            if bad >= 12 or shutil.disk_usage(db_path(names[0]).parent).free < 1.5e9:
-                print('too many errors or less than 1.5 GB of disk free, stopping', flush=True); bad += 1; groups = []
+            if bad >= 12 or shutil.disk_usage(db_path(names[0]).parent).free < MIN_FREE:
+                print('too many errors or less than 8 GB of disk free, stopping', flush=True); bad += 1; groups = []
     for c in db.values():
         c.close()
     if names == ('height',) and not bad:
@@ -410,6 +444,19 @@ def get(name: str, z: int, x: int, y: int) -> bytes | None:
 _NAMES = '<any("height", "slope-1m", "traces-1m"):name>'
 
 
+CACHE = 'public, max-age=31536000, immutable'                  # only for addresses with the current ?v=
+
+
+@functools.lru_cache(16)
+def _version_at(name, mtime):
+    return status(name).get('version')
+
+
+def _version(name):
+    p = db_path(name)
+    return _version_at(name, p.stat().st_mtime_ns) if p.exists() else None
+
+
 @bp.route(f'/tiles/{_NAMES}/<int:z>/<int:x>/<int:y>.<any(avif, webp, png):ext>')
 def tile(name, z, x, y, ext):
     q = SETS[name]; z0, z1 = q['z']
@@ -422,7 +469,7 @@ def tile(name, z, x, y, ext):
     except sqlite3.Error as e:
         log.warning('%s: %s', name, e); r = jsonify({'error': 'store unavailable'}); r.status_code = 503; r.headers['Retry-After'] = '60'; r.headers['Access-Control-Allow-Origin'] = '*'
         return r
-    h = {'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=604800' if b else 'public, max-age=3600'}
+    h = {'Access-Control-Allow-Origin': '*', 'Cache-Control': CACHE if request.args.get('v') == _version(name) else 'public, max-age=300'}
     if b is None:
         return Response(status=204, headers=h)
     h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('' if ext == q['ext'] else '-' + ext[0]) + '"'
