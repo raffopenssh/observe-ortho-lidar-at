@@ -8,7 +8,7 @@ rock. The tree can be real; only its height is unreliable. So: **classify, never
 | stage | trees | input | class |
 |---|---|---|---|
 | 1 `cell_slope` | all | `slope_p90` of the res-12 cell (5 m DTM, already in every NEO1 row) | high >= 64, medium >= 58, else low; 255 = not rated |
-| 2 `dtm_1m` (optional) | >= 45 m with slope_p90 52-75 | 1 m BEV DTM at the apex | high: loss > 8 or range4 >= 14 or slope15 >= 65; medium: loss > 5 or slope15 >= 52 |
+| 2 `dtm_1m` (where measured) | >= 3 m with slope_p90 >= 46 (`WIDE`, national run); `--measure`: >= 45 m, 52-75 | 1 m BEV DTM at the apex | high: loss > 8 or range4 >= 14 or slope15 >= 65; medium: loss > 5 or slope15 >= 52 |
 
 Stage 2 overrules stage 1. Metrics: `loss` = max DTM closer than 4 m (45 px) minus DTM at the apex, `range4` = max - min there,
 `slope15` = plane within 15 m. `h_up` = h - loss (stage 1: median loss at that slope): conservative, not the true height.
@@ -54,6 +54,10 @@ Cost: stage 1 0.06 s for 4.2 M apices, no download; `--sync` 1.8 s per KG, 200 M
 missed). Lower trees fit less well (all heights, 5 KGs, threshold 66: recall 0.76, precision 0.65). In only 11 of 5,102 cells do such
 trees differ in class, so one class per cell is enough for the bins.
 
+**All heights, all slopes measured** (KG 67404, 754,420 trees; stage 1 against the 1 m rule): the class differs for 9.2 %. 24,794 are high
+only by cell slope, 12,423 only at 1 m. Recall 0.84-0.89 and precision 0.60-0.80 below 45 m. Cells from 46 deg hold 32 % of the trees
+and 99.8 % of the 1 m-high ones, hence `WIDE`. Agreement with the 1 m rule, not with trees measured on the ground.
+
 **Better stem foot (tested, not adopted)**: a percentile of the DTM in the uphill half disc (radius 3-8 m). It reaches 11 of 11 only with
 thresholds fitted to these trees, and its height moves with the radius (tree 2: 5 to 48 m). No gain over the rule.
 
@@ -73,12 +77,17 @@ thresholds fitted to these trees, and its height moves with the radius (tree 2: 
 
 ## Run
 
-Stage 1 is the national product: one rule, hex data already on disk, no region treated differently. Stage 2 is off; if it is ever
-used, run it for all of Austria (`--plan` first), not for one region.
+Stage 1 needs nothing but local data. Stage 2 is run for all of Austria on a peer without the corpus: `tree_slope_build.py` pulls the
+apices from the public per-KG containers (about 10 GB of egress on the primary, once) and measures them on the BEV rasters.
+
+    TREE_SLOPE_DB=data/tree_slope_peer.sqlite python3 tree_slope_build.py --workers 3     # on the peer, resumable
+    python3 tree_slope.py --install tree_slope_peer.sqlite                                # on the primary, resumable
+
+Only trees >= 45 m are listed one by one in `/trees/slope-risk`; `/trees/bbox` has the final class of every tree.
 
     python3 tree_slope.py --sync                    # stage 1 records + flags, local data (hourly in ne-linear.service)
     python3 tree_slope.py --plan                    # what stage 2 would read
-    python3 tree_slope.py --measure --max-mb 150    # stage 2 (off), resumable, reads BEV: on a peer (add --no-flags), then
+    python3 tree_slope.py --measure --max-mb 150    # stage 2, tall trees only, resumable, reads BEV: on a peer (add --no-flags), then
     python3 tree_slope.py --install peer.sqlite     # take the peer's store over on the primary
     python3 tree_slope.py --tree 14.70231,47.58589  # everything known about one tree
     python3 tree_slope.py --status

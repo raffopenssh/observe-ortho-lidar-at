@@ -742,7 +742,7 @@ Tree height risk (rule {_ts.RULE_ID}). Three fields per tree on /api/v1/trees/bb
   h_risk_source   cell_slope | dtm_1m, how the class was found:
   cell_slope (every tree): 90th percentile of the 5 m terrain slope in the tree's res-12 cell (cells field
     slope_p90). high from {_ts.T_HIGH} deg, medium from {_ts.T_MED} deg, else low. h_up = height minus the median height error at that slope.
-  dtm_1m (trees >= 45 m on uncertain ground, slope_p90 {_ts.BAND[0]}-{_ts.BAND[1]} deg; optional check, not run nationally so far; it overrules cell_slope): 1 m terrain model
+  dtm_1m (where the 1 m terrain model was read at the apex: trees >= 3 m in cells with slope_p90 >= {_ts.WIDE[0]} deg; it overrules cell_slope): 1 m terrain model
     around the apex pixel. loss = highest terrain closer than 4 m minus terrain at the apex; range4 = highest minus lowest
     terrain closer than 4 m; slope15 = slope of the plane fitted within 15 m; h_up = height minus loss.
     high: loss > 8 m or range4 >= 14 m or slope15 >= 65 deg. medium: else loss > 5 m or slope15 >= 52 deg. low: else.
@@ -753,7 +753,7 @@ Tree height risk (rule {_ts.RULE_ID}). Three fields per tree on /api/v1/trees/bb
   Limits: the thresholds are a heuristic, not calibrated on trees measured on the ground. high means "do not trust
   this height", not "no tall tree": a real tall tree on a cliff is rated high too. low is no accuracy statement.
   Cells, bins and blocks: tree_h, tree_h_max and canopy_h_* keep every raw height. The class of all trees in a cell follows from the
-  slope_p90 the row already carries; /api/v1/trees/slope-risk gives the thresholds and the few measured trees that differ
+  slope_p90 the row already carries; /api/v1/trees/slope-risk gives the thresholds and the measured trees >= 45 m that differ (lower ones: h_risk of /trees/bbox)
   (/api/v1/cells JSON has it as trees.h_risk, from cell_slope alone). Set a report (source auto-slope) right with POST /api/v1/flags.
   Age is a different matter: a tree can be right for its flight year (als_year on each tree) and be gone today.
 Height mosaic (/api/v1/trees/mosaic): Height mosaic shows whether tall and short trees stand side by side or neighbours are
@@ -982,6 +982,9 @@ GET /api/v1/heightfield?bbox=…[&cell=25][&landcover=1]
     rows_major_north_to_south:true, z:[[m a.s.l. | null]], elev_min, elev_max,
     landcover:[[class code]] + landcover_legend when asked}}. cell ≥ 25 (the native grid),
     ≤ 250 000 cells per call. 404 + ready:false where no product ≥ 2.1 grid exists yet.
+GET /tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif
+    1 m hillshade of Austria: 512 px AVIF tiles, z 12–16 (Leaflet: tileSize 512, zoomOffset -1), flat ground = 180, light from
+    four directions so that cliffs stay readable. 204 = no tile. Metadata and build status: GET /tiles/hillshade-1m.json
 GET /tiles/hillshade/{{z}}/{{x}}/{{y}}.png  ·  GET /tiles/slope/{{z}}/{{x}}/{{y}}.png
     256 px XYZ tiles, hillshade z 7–17, slope z 10–17, rendered from the 25 m DTM grid (X-Resolution-M: 25).
     204 = no data in this tile. Cache-Control 1 year, immutable, strong ETag (send
@@ -1280,6 +1283,7 @@ GET /api/v1/cells?lon=15.0857&amp;lat=47.0665&amp;k=1</pre>
 <tr><td>Per-cell observations (H3 res 12, ~300 m²)</td><td><code>/api/v1/cells?bbox=</code> · <code>/api/v1/cells?lon=&amp;lat=&amp;k=1</code> · <code>/api/v1/cells/{{h3}}</code></td></tr>
 <tr><td>Whole-KG cell file (download)</td><td><code>/api/v1/kg/{{code}}/cells</code> (<code>format=h3b</code> | <code>json</code> summary)</td></tr>
 <tr><td>Relief grid for 2.5D</td><td><code>/api/v1/heightfield?bbox=&amp;cell=50</code></td></tr>
+<tr><td>Hillshade 1 m map tiles</td><td><code>/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif</code></td></tr>
 <tr><td>Hillshade / slope map tiles</td><td><code>/tiles/hillshade/{{z}}/{{x}}/{{y}}.png</code> · <code>/tiles/slope/…</code></td></tr>
 <tr><td>Which KGs are processed</td><td><code>/api/v1/kgs?bbox=</code> · <code>/api/v1/kgs?limit=1000&amp;offset=0</code> · <code>/api/v1/kg/{{code}}</code></td></tr>
 <tr><td>Coverage</td><td><code>/api/v1/status</code></td></tr></table>
