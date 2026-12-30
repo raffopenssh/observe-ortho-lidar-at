@@ -963,7 +963,7 @@ GET /api/v1/trees/bbox?bbox=…[&min_height=3][&max_height=…][&limit=2000][&re
     client_id "auto-rebin:…"). "added" holds only trees people added.
     realistic=1 (default) removes what the height distribution says are not trees: the saturated
     ≥ 60 m bin, local spikes ≥ 45 m (masts, wind turbines, cranes), flagged cells (dropped_qa) and
-    the apices of machine-detected linear noise (straight chains of small "trees"; each run carries a
+    the apices of machine-detected linear noise (straight chains of small "trees", and "trees" on overhead wires seen in the 1 m surface; each run carries a
     flag: layer trees, claim spurious, source auto-linear, expected.hint "linear") and the extra tops readers
     flagged as part of another tree (expected.hint "crown", their crown_m2 goes to that tree — #same-tree); realistic=0 gives the raw apices. objects=structures returns the non-tree objects
     instead ({{type, lon, lat, height_m, height_robust_m, area_m2, confidence, dh_m, cell, kg_code}};

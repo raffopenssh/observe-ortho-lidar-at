@@ -1,5 +1,7 @@
 # Linear noise in the tree apices (`ne_linear.py`)
 
+Two sources since 30 Dec 2026: **chain** (this rule, apex columns alone) and **wire** (`wire_mask.py`, below). `run.src` says which.
+
 Thin elevated linear objects leave a 1–2 m wide ridge in the nDSM; the apex
 finder turns it into a chain of small "trees". `ne_linear.py` finds those
 chains from the apex columns of the NE corpus alone (no raster), hides
@@ -30,13 +32,42 @@ Thin chains without a visible sag pass only when very clean (chord ≤ 0.45 m,
 Sample of 250 random KGs (2026-11): 190 runs, 51 km, 0.05 % of all apices;
 24 randomly drawn runs checked by eye, none a row of trees.
 
+## Second source: wire pixels of the 1 m surface (`wire_mask.py`)
+
+The chain rule must skip parallel conductors and lines beside trees. The 1 m BEV surface shows them directly: a wire is a ridge
+1-2 px wide with nothing but air below, a crown is not. OpenStreetMap lines (power line, minor line, cableway) only say where to look.
+The rule is in the module docstring: thin ridge, air below (11 x 11 m opening), continuous over 61 m, at most 30 % of the strip thin
+(thickets), and every stretch must stand out from the strips beside it. An apex is hidden when a wire pixel within 2 m reaches 60 % of its height.
+
+* **Built once, on a VM** (`--build`, BEV downloads only): 31,739 blocks of 1,024 m, 10,091 with wires, 25.5 M pixels, 24 MB
+  (`data/wire_mask.sqlite`). The primary only compares its apices with it: no raster read, moved and new trees are covered.
+  An incomplete store is ignored (`wire_mask.tag`), a new one makes every KG due in `ne_linear --backfill`.
+* **Safety check** on fake lines 100-150 m beside the real ones, 20 KGs never used for tuning: 0 of 30,213 trees hit; 19,089 of 32,933
+  apices in the real corridors found. The version before it hit 7 trees in the forest of KG 80101, which was not repeated with the
+  final rule. So: rare errors are possible, `rejected` brings the trees of a run back.
+* **Integrity**: 80 random blocks computed again with the code before `bev_blocks`: 111,659 pixels, 0 different.
+* **Effect** on 60 random KGs, on top of what the chain rule hides: 25,992 of 5,684,138 apices (0.46 %; resampling the KGs gives
+  0.24-0.93 %), 32 KGs with any. For Austria that is roughly 2.5 million (1.3-5.1). Estimate: drawn from the 6,133 KGs whose tree
+  measurement was done by then. The true figure is in `--status` (`by_source`) after the backfill.
+
+  | KG | trees | hidden in addition |
+  |---|---|---|
+  | 19556 | 4,791 | 1,383 |
+  | 19544 | 34,645 | 1,909 |
+  | 46116 | 12,860 | 2,248 |
+  | 80101 (forest) | 398,953 | 18 |
+  | 67404 | 754,420 | 0 |
+* Runs: one per res-9 hexagon, about 57 apices each, so roughly 60,000 `auto-linear` reports nationally.
+* **Not covered**: substations (the rule took 12 % of the trees of comparison areas there), lines missing in OpenStreetMap,
+  wires with large gaps in the laser data. `layers` per block counts the 160 m margin too, so its sum exceeds the pixel count.
+
 ## Store, flags, read path
 
 * `data/linear_noise.sqlite` (primary only, **not served by any route**):
   `kg(kg, digest, ver, …)` and `run(kg, cell, x0, y0, x1, y1, n, len_m,
-  h_med, sags, sag_m, chord, crown_med, lat_rms, keys)` — endpoints in
+  h_med, sags, sag_m, chord, crown_med, lat_rms, keys, src)` — endpoints in
   EPSG:3035, `keys` = sorted `uint64 (x << 32 | y)` of the member apices.
-  A KG is recomputed only when its `neo1_digest` or `ne_linear.VERSION` changes.
+  A KG is recomputed only when its `neo1_digest`, `ne_linear.VERSION` or the installed wire mask changes.
 * Flags: one report per run — layer `trees`, claim `spurious`, source
   `auto-linear`, subject = the run's middle apex, `expected:
   {"absent":true,"hint":"linear","n":…,"len_m":…}` — written by
