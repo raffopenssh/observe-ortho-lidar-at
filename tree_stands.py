@@ -4,7 +4,7 @@
 One row per res-10 hexagon (~1.5 ha — a forestry stand) that holds >= 1 realistic
 apex.  **No pass of its own**: ``StandAcc`` rides the daily ``cells_national`` build
 (``Acc.add_table``), i.e. it sees exactly the apices that become ``tree_hh`` there —
-exact heights, tree QA + rebin applied, border chunks deduplicated.  Totals therefore
+exact heights, tree QA + rebin applied, border chunks deduplicated, border trees added.  Totals therefore
 equal ``/api/v1/trees/stats`` apex for apex, and the store carries the same ``gen``.
 
 Store = ``data/ne/stands/`` — plain ``.npy`` columns, mmapped by the web workers
@@ -141,7 +141,8 @@ class StandAcc:
 # --- national hexagon table, one body (GET /api/v1/trees/hexes?res=9&format=bin) --------------
 # NEX1 like /cells/national (``cells_national.decode`` reads it), written next to the store from the
 # very sums of the build pass: h_sum is the exact Σ apex height (0.25 m units = the stored NET1 step),
-# so trees / h_sum / tallest / bands equal /stats/unit over the same hexagon, apex for apex.
+# so trees / h_sum / tallest / bands equal /stats/unit over the same hexagon, apex for apex, except for the border
+# trees (rebin_added, 0.06 %): they count here, /stats/unit reads the cells' own files and lacks them.
 
 HEX_RESES = (9,)                 # res 10 = 55 MB gzip per download: not offered (metered host); areas → JSON form
 HEX_MAGIC = b'NEX1'

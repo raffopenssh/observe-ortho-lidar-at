@@ -59,7 +59,10 @@ No tree disappears because of rb1. Every off-file apex is decided once, per KG f
 Invariant per KG file, asserted by `ne_rebin.check()` and `tests/test_rebin_added.py`:
 **stored == served + added + dup + qa (+ capped)**.
 
-**Decision (Check B): Option 1.** Added trees stay out of every cell figure — `tree_h` / `tree_n` /
+**Decision (Check B): Option 1**, narrowed on 30 Dec 2026: added trees stay out of every *per-cell* figure and container,
+but the national sums count them (`cells_national.tree_rows`: tree_n, tree_hh, canopy, stands, hexes, mosaic). Each goes once to the
+unit that owns its target cell; trees without a cell row in any file (4,343 `no_row`) stay out. `/stats/unit` is unchanged.
+Per-cell figures — `tree_h` / `tree_n` /
 `canopy_h_p*` remain the measured apex set of the cell's own file. An `add` is stored through the same path as a `missing` report (`tree_user`, op add,
 reporter = `tree_user.system_reporter('auto-rebin')`) and — since 2026-11-27 — served as an **ordinary
 `/trees/bbox` row** (not in the `added` block, not in `/trees/taxa`; `off_file=0` leaves them out;

@@ -104,7 +104,7 @@ _f('dtm_m', 'i8', '×0.25 m', -128, 'mean terrain change newest−oldest flight'
 _f('structures_cover', 'u8', '/255', U8_UNK, 'mean fraction under segmented structures (observed children)', 'mean')
 _f('cover', 'u8', '/255 per group (header.groups order)', None, 'mean cover fraction per group over observed children',
    'mean', shape=[len(ne_h3.GROUPS)])
-_f('tree_n', 'u32', 'count', None, 'summed tree apices h ≥ 3 m (per-cell count saturates at 255)', 'sum')
+_f('tree_n', 'u32', 'count', None, 'summed tree apices h ≥ 3 m (per-cell count saturates at 255), border trees only a neighbour file holds included', 'sum')
 _f('structures_n', 'u32', 'count', None, 'summed segmented man-made objects (per-cell count saturates at 255)', 'sum')
 _f('forest_loss_n', 'u16', 'count', None, 'children with a Hansen GFC loss year', 'sum')
 # --- NEB1 objects ---------------------------------------------------------
@@ -164,6 +164,26 @@ def parent_ids(ids: np.ndarray, res: int, child_res: int = ca.RES) -> np.ndarray
 
 # === SECTION: accumulator ===
 
+ADDED_ID = 'ba1'                 # border trees in the national sums; a change makes the next build due
+
+
+def tree_rows(t: ca.Table, add: np.ndarray | None = None) -> tuple:
+    """Every tree of a table once -> (cell row, NET1 word, height risk high, added trees per cell row).
+
+    A cell is read from ONE product file.  Along municipality borders another file can hold trees of that cell
+    the owner lacks; ``rebin_added`` finds them (twins removed) and they are merged in here, so the national sums
+    count what /trees/bbox serves.  A target cell without a row in any file is left out."""
+    ci, words = t.gather_trees(); high = tree_slope.high_table(t, ci, words); n = np.zeros(len(t), np.int64)
+    if add is None or not len(add) or not len(t):
+        return ci, words, high, n
+    i = np.minimum(np.searchsorted(t.ids, add['cell']), len(t) - 1); ok = t.ids[i] == add['cell']; i, a = i[ok], add[ok]
+    s90 = t.obs['s90'][i]; hi = np.zeros(len(a), bool)
+    for k in np.unique(a['kg']).tolist():
+        m = a['kg'] == k; r = tree_slope.rows(f'{k:05d}', a['x'][m], a['y'][m], s90[m], a['cell'][m]); hi[m] = r['risk'] == tree_slope.HIGH
+    c = np.concatenate([np.asarray(ci, np.int64), i]); o = np.argsort(c, kind='stable')
+    return c[o], np.concatenate([words, a['word'].astype(words.dtype)])[o], np.concatenate([high, hi])[o], np.bincount(i, minlength=len(t))
+
+
 class Acc:
     """Partial per-parent sums appended per Table, reduced once at the end."""
 
@@ -174,7 +194,8 @@ class Acc:
         self.stands = None           # tree_stands.StandAcc: res-10 tree sums from the same apices
         self.mosaic = None           # height_mosaic.MosaicAcc: res-11 height / pair sums from the same apices
 
-    def add_table(self, t: ca.Table) -> None:
+    def add_table(self, t: ca.Table, add: np.ndarray | None = None) -> None:
+        """``add`` = trees of these cells that only another KG file holds (:func:`tree_rows`)."""
         n = len(t)
         if n == 0:
             return
@@ -237,10 +258,11 @@ class Acc:
                 top = np.zeros(m); np.maximum.at(top, inv[has_b], np.nan_to_num(bh_max)[has_b])
                 out['bld_h_top'] = top
         # --- NET1 -----------------------------------------------------------
-        ci, words = t.gather_trees()
+        ci, words, high, n_add = tree_rows(t, add)
+        out['tree_n'] = out['tree_n'] + bc(allm, n_add.astype(np.float64)).astype(np.int64)
         out['tree_hh'] = np.zeros((m, TREE_HH_BANDS), np.int64); out['tree_hh_high'] = out['tree_hh']
         if words.size:
-            h = ca.decode_trees(words)['h_m']; high = tree_slope.high_table(t, ci, words)
+            h = ca.decode_trees(words)['h_m']
             if self.stands is not None:
                 self.stands.add(t, observed, ci, h, high)
             band = tree_hh_band(h)
@@ -256,7 +278,7 @@ class Acc:
                 out['tree_hh_high'] = np.bincount((inv[ci] * TREE_HH_BANDS + band)[high], minlength=m * TREE_HH_BANDS).reshape(m, TREE_HH_BANDS).astype(np.int64)
                 top = np.zeros(m); np.maximum.at(top, inv[ci][~high], h[~high]); out['canopy_h_top_ok'] = top
         if self.mosaic is not None:                  # also without a tree: slope and crown cover count in the window
-            self.mosaic.add(t, ci, words, high if words.size else np.zeros(0, bool))
+            self.mosaic.add(t, ci, words, high)
         self.parts.append(out)
 
     def reduce(self) -> dict:
@@ -394,13 +416,18 @@ def header_for(res: int, n: int, gen: str, epoch, extra: dict | None = None) -> 
 
 # === SECTION: build (CLI / timer) ===
 
+def _added() -> tuple:
+    import rebin_added
+    return rebin_added.national()
+
+
 def current_gen() -> str:
     """Corpus generation of the aggregate.  Folds the corpus-wide tree-QA token
     (``tree_qa.corpus_sig``: tree_n / tree_hh / tree_h_max count the default /trees/bbox
     apex set, 2026-11-22); hourly linear-noise churn of that token is absorbed by
     :func:`minor_drift`."""
     tq = ca._tree_qa.corpus_sig()
-    h = hashlib.sha256(f'{ALGO}|{_green_fix.FIX_ID}|{ca.cells_generation()}|tq|{tq["id"]}|{tq["tok"]}|ts|{tree_slope.corpus_token()}'.encode())
+    h = hashlib.sha256(f'{ALGO}|{_green_fix.FIX_ID}|{ca.cells_generation()}|tq|{tq["id"]}|{tq["tok"]}|ts|{tree_slope.corpus_token()}|{ADDED_ID}{_added()[1]}'.encode())
     return h.hexdigest()[:24]
 
 
@@ -434,7 +461,7 @@ def minor_drift(meta: dict | None, files: dict, now: float | None = None) -> dic
     """→ ``{changed_files, cells_delta, age_d}`` when the corpus moved so
     little since *meta*'s build that the rebuild can wait, else None."""
     import calendar
-    if not meta or meta.get('algo') != ALGO or meta.get('green_fix') != _green_fix.FIX_ID or meta.get('tree_slope') != tree_slope.RULE_ID:
+    if not meta or meta.get('algo') != ALGO or meta.get('green_fix') != _green_fix.FIX_ID or meta.get('tree_slope') != tree_slope.RULE_ID or meta.get('added') != ADDED_ID:
         return None
     try:
         built = calendar.timegm(time.strptime(meta['built_at'], '%Y-%m-%dT%H:%M:%SZ'))
@@ -552,7 +579,30 @@ def plan(files: dict | None = None) -> list[dict]:
             sigs = {k: ksig[k] for k in inv}
             units.append({'id': f'g{gid:x}', 'kind': 'g', 'r10s': np.unique(rg[s:e]), 'kgsigs': sigs, 'chunks': e - s,
                           'sig': _sha(base, rg[s:e].tobytes(), kg_[s:e].tobytes(), json.dumps(sigs, sort_keys=True))})
+    _attach_added(units, c)
     return units
+
+
+def _attach_added(units: list[dict], c) -> None:
+    """Give each added tree to the one unit that owns its cell; only units that get one change their signature."""
+    add, _ = _added()
+    if not len(add):
+        return
+    r10 = parent_ids(add['cell'], 10); by = {u['id']: u for u in units}; own = {}
+    for u in units:
+        if u['kind'] == 'g':
+            own.update(dict.fromkeys(u['r10s'].tolist(), u['id']))
+    ur, inv = np.unique(r10, return_inverse=True); uid = []
+    for r in ur.tolist():
+        k = own.get(r)
+        if k is None:
+            q = c.execute('SELECT kg FROM chunk WHERE r10=?', (r,)).fetchone(); k = f'k{q[0]}' if q else ''
+        uid.append(k if k in by else '')
+    name, which = np.unique(np.array(uid), return_inverse=True); which = which[inv]
+    for j, k in enumerate(name.tolist()):
+        if k:
+            u = by[k]; u['add'] = a = add[which == j]
+            u['sig'] = _sha(u['sig'], ADDED_ID, a.tobytes(), ','.join(tree_slope.tok(f'{g:05d}') for g in np.unique(a['kg']).tolist()))
 
 
 def _pack(a: np.ndarray) -> np.ndarray:
@@ -675,10 +725,9 @@ def compute_unit(u: dict, d: Path | None = None, mosaic_d: Path | None = None) -
     if chunks:
         t = ca.gather(chunks, None); cells = len(t)
         if 'nat' in need:
-            acc.add_table(t)
+            acc.add_table(t, u.get('add'))
         elif cells:
-            ci, words = t.gather_trees()
-            mos.add(t, ci, words, tree_slope.high_table(t, ci, words))
+            mos.add(t, *tree_rows(t, u.get('add'))[:3])
     red = acc.parts[0] if acc.parts else None
     stand = acc.stands.parts[0] if acc.stands.parts else None
     ok = ok and live()
@@ -984,7 +1033,7 @@ def build(verbose: bool = True, force: bool = False, jobs: int | None = None, me
         kgs = sorted(files)
         epoch = ca._epoch_pin()
         built_at = _iso_now()
-        out_meta = {'algo': ALGO, 'tree_slope': tree_slope.RULE_ID, 'gen': gen, 'epoch': epoch, 'built_at': built_at, 'kgs': len(kgs),
+        out_meta = {'algo': ALGO, 'tree_slope': tree_slope.RULE_ID, 'added': ADDED_ID, 'gen': gen, 'epoch': epoch, 'built_at': built_at, 'kgs': len(kgs),
                     'units': len(units), 'units_built': built, 'chunks': sum(u['chunks'] for u in units),
                     'chunks_read': chunks_read, 'dup_r10s': int(sum(u['r10s'].size for u in units if u['kind'] == 'g')),
                     'rows': {}, 'bytes_gz': {}, 'fields': [f for f in FIELDS if f != 'id'],

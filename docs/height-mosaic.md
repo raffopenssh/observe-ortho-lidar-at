@@ -74,8 +74,8 @@ directions, measured only inside forest of one real flight (9 135 sections). Log
 * **Trees dropped at municipality borders.** `/trees/bbox` lists trees whose `kg_code` is not the municipality that owns their res-12 cell
   (0.02 to 0.3 % of the trees in 5 test areas); the merged cell tables leave them out, so `tree_n`, `/trees/hexes` and this layer miss
   them. They are mostly separate trees (median 4 to 6 m from the next one). Effect here: up to 0.05 in mosaic and one or two 0.5 m
-  bins in stand_h near such borders. Shown by recomputing 5 areas: without these trees 4 of 5 agree with the served bytes to rounding
-  (one cell excepted); the fifth had input tiles missing. Where the merge drops them was not traced.
+  bins in stand_h near such borders. **Fixed in the national pass since `added: ba1`** (docs/tree-cell-assignment.md), no rerun needed. Shown by recomputing 5 areas: without these trees 4 of 5 agree with the served bytes to rounding
+  (one cell excepted); the fifth had input tiles missing. Cause: a cell is read from one product file by design.
 * **Ground roughness**, see the last section.
 
 ## Check 2, pilot: forest or survey

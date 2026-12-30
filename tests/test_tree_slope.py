@@ -121,6 +121,42 @@ def test_peer_run_and_install():
         T.SRC = None; os.environ['TREE_SLOPE_DB'] = db; Path(db).unlink(missing_ok=True); Path(peer).unlink(missing_ok=True); T._snap['t'] = 0.0
 
 
+def test_topup_reads_only_what_is_missing():
+    """Hourly top-up: a moved and a new tree are measured, everything else is kept by its position; then nothing is due."""
+    import cells_api as ca
+    state = {'dig': 'd1'}; reads = []
+    class Src:
+        def digest(self, kg): return state['dig']
+        def apices(self, kg, min_h=0.0): return tuple(a[V[2] >= min_h] for a in V)
+    class Ras:
+        ds = {}
+        def read(self, layer, b):
+            reads.append((layer, b)); xx, yy = np.meshgrid(np.arange(b[0], b[2]), np.arange(b[3], b[1], -1)); g = xx * 0.5
+            if layer == 'DSM':
+                for a, c, h in zip(V[0], V[1], V[2]):
+                    g = g + np.where((xx == a) & (yy == c), h, 0.0)
+            return g.astype(np.float32)
+        def close(self): pass
+    X, Y = 4650020, 2750020
+    V = (np.array([X, X + 3000], np.int32), np.array([Y, Y], np.int32), np.array([12.0, 20.0], np.float32), np.array([60, 60], np.uint8))
+    keep = ca._files, T._h_max, T.Rasters; ca._files = lambda: {'00001': {}}; T._h_max = lambda kg: float(V[2].max()); T.Rasters = Ras; T.SRC = Src()
+    try:
+        assert T.pending(T.MIN_H) == [] and T.topup(flags=False, quiet=True) is not None and not reads       # no national store: no measurement
+        T.rate_kg('1', T.LOW_H, rasters=Ras(), flags=False, band=T.WIDE); reads.clear()
+        assert T.pending(T.LOW_H, True) == []                                # complete: nothing due, nothing read
+        T.topup(flags=False, quiet=True); assert not reads
+        V = (np.array([X, X + 3001, X + 6000], np.int32), np.array([Y, Y, Y], np.int32), np.array([12.0, 20.0, 8.0], np.float32), np.array([60, 60, 60], np.uint8))
+        state['dig'] = 'd2'                                                  # new file: one tree moved by 1 m, one is new
+        assert T.pending(T.LOW_H, True) == ['00001']
+        T.topup(flags=False, quiet=True); T._snap['t'] = 0.0
+        assert len(reads) == 4 and all(b[0] > X + 1000 for _, b in reads), reads      # two blocks, not the one under the unchanged tree
+        r = T.runs()[0]; assert (r['n'], r['n_measured'], r['n_open'], r['min_h']) == (3, 3, 0, T.LOW_H), r
+        assert T.rows('1', *V[:2], V[3])['src'].tolist() == [1, 1, 1] and T.load('1')['key'].size == 3       # the old position is gone
+        reads.clear(); T.topup(flags=False, quiet=True); assert not reads and T.pending(T.LOW_H, True) == []
+    finally:
+        ca._files, T._h_max, T.Rasters = keep; T.SRC = None; Path(os.environ['TREE_SLOPE_DB']).unlink(missing_ok=True); T._snap['t'] = 0.0
+
+
 def test_machine_report_hides_nothing():
     """``wrong_height`` from a person hides the tree; the same claim from auto-slope must not."""
     import public_flags as pf

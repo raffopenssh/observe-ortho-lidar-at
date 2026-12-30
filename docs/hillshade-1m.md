@@ -21,6 +21,14 @@ The primary never renders: a request is one primary-key read. Without the file, 
 It is a picture for people. Tree classes come from the DTM itself (`tree_slope.py`), not from these tiles.
 Straight faint edges that do not lie on a tile border are in the BEV source.
 
+## Seams
+
+The corrections of the 25 m layer (docs/hillshade-seams.md: 5 m shift, stale tiles, 0 m fill, product hand-over) repair *our stitched
+products*. This layer reads the BEV DTM directly and resamples once with an 8 m halo, so there is nothing to repair. Measured on 331 finished
+units: before compression the step across tile and unit edges equals the step inside (0.45 / 0.46, 1.66 / 1.32, 0.97 / 1.02 grey levels).
+AVIF leaves about 1 grey level at tile edges with random sign; no line is visible at the worst of 900 tile corners. The joins of the BEV
+50 km sheets are clean at 200 places. Not checked: fill values or flight steps inside the BEV model itself.
+
 ## Run
 
     python3 hillshade_1m.py --build --workers 2     # resumable; exit 1 while units are open

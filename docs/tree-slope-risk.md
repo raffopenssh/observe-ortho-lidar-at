@@ -85,7 +85,8 @@ apices from the public per-KG containers (about 10 GB of egress on the primary, 
 
 Only trees >= 45 m are listed one by one in `/trees/slope-risk`; `/trees/bbox` has the final class of every tree.
 
-    python3 tree_slope.py --sync                    # stage 1 records + flags, local data (hourly in ne-linear.service)
+    python3 tree_slope.py --topup                   # hourly in ne-linear.service: moved / new trees, at most 40 MB from BEV
+    python3 tree_slope.py --sync                    # stage 1 records + flags, local data
     python3 tree_slope.py --plan                    # what stage 2 would read
     python3 tree_slope.py --measure --max-mb 150    # stage 2, tall trees only, resumable, reads BEV: on a peer (add --no-flags), then
     python3 tree_slope.py --install peer.sqlite     # take the peer's store over on the primary
@@ -93,6 +94,13 @@ Only trees >= 45 m are listed one by one in `/trees/slope-risk`; `/trees/bbox` h
     python3 tree_slope.py --status
 
 Bump `RULE_ID` with any threshold change: ETags and the national generation follow. A missing or broken store means stage 1 for all.
+
+### Hourly top-up
+
+A KG is due when its file, position frame or the rule changed, or when a steep tree >= 3 m has no measurement. Measurements are keyed by
+the position on the ground, so only the blocks under moved or new trees are read; the ground did not move. Until its turn a tree carries
+the cell-slope class (`h_risk_source: cell_slope`), so the state of every tree is visible. The national run cannot see trees that QA hides;
+the top-up measures those too, once. `--status` shows what is open.
 
 ## Limits
 

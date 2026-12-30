@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import cells_api as ca
 import cells_national as cn
+import rebin_added as ra
 
 
 def _first_kg():
@@ -92,7 +93,7 @@ def test_tree_qa_fold():
         files = ca._files()
         if not files:
             return                                                 # no corpus on this host (public fork)
-        meta = {'algo': cn.ALGO, 'tree_slope': cn.tree_slope.RULE_ID, 'green_fix': cn._green_fix.FIX_ID, 'kgs': len(files), 'corpus': cn._corpus_sig(files),
+        meta = {'algo': cn.ALGO, 'added': cn.ADDED_ID, 'tree_slope': cn.tree_slope.RULE_ID, 'green_fix': cn._green_fix.FIX_ID, 'kgs': len(files), 'corpus': cn._corpus_sig(files),
                 'built_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'build_started': time.time(),
                 'tree_qa': {'id': 'x+thx1', 'kgs': 3700, 'hidden': 300000}}
         assert cn.minor_drift(meta, files) is not None
@@ -103,9 +104,48 @@ def test_tree_qa_fold():
         assert cn.minor_drift(meta, files) is None
         sig.update(hidden=300000, id='y+thx1')                     # rule bump
         assert cn.minor_drift(meta, files) is None
+        sig.update(id='x+thx1')
+        assert cn.minor_drift({k: v for k, v in meta.items() if k != 'added'}, files) is None     # built without the border trees
         assert cn.minor_drift({k: v for k, v in meta.items() if k != 'tree_qa'}, files) is None   # built before the fold
     finally:
         ca._tree_qa.corpus_sig = real
+
+
+def test_added_trees_counted_once():
+    """Border trees (rebin_added): merged by target cell, nothing lost, a cell without a row is left out."""
+    import tree_slope
+    class Tab:
+        ids = np.array([10, 20, 30], np.uint64); obs = {'s90': np.array([10, 80, 10], np.uint8)}; kgs = ['00001']; kg_idx = np.zeros(3, int)
+        def __len__(self): return 3
+        def gather_trees(self): return np.array([0, 2, 2]), np.array([1, 2, 3], '<u4')
+    add = np.array([(5, 0, 0, 90, 7), (20, 0, 0, 91, 7), (30, 0, 0, 92, 8), (99, 0, 0, 93, 8)], ra.NAT_DT)
+    ci, w, high, n = cn.tree_rows(Tab(), add)
+    assert ci.tolist() == [0, 1, 2, 2, 2] and w.tolist() == [1, 91, 2, 3, 92] and n.tolist() == [0, 1, 1]
+    assert high.tolist() == [False, True, False, False, False]               # rated like any tree: here by its cell
+    for none in (None, add[:0]):
+        ci, w, high, n = cn.tree_rows(Tab(), none); assert w.tolist() == [1, 2, 3] and not n.any() and len(high) == 3
+
+
+def test_added_trees_national():
+    """With a corpus: every added tree changes exactly one unit and one parent, by exactly one."""
+    files = ca._files()
+    if not files:
+        return
+    real = cn._added; cn._added = lambda: (np.zeros(0, ra.NAT_DT), '')
+    try:
+        base = cn.plan(files); u = min((u for u in base if u['kind'] == 'k'), key=lambda u: files[u['kg']]['cells_n']); kg = u['kg']; t = _table(kg)
+        dup = np.isin(cn.parent_ids(t.ids, 10), u['dup']); j = np.flatnonzero(~dup)[[0, -1]]
+        a = np.array([(t.ids[i], 0, 0, (200 << 10) | (50 << 18), int(kg)) for i in j], ra.NAT_DT)
+        cn._added = lambda: (a, 'tok'); units = cn.plan(files); old = {v['id']: v['sig'] for v in base}
+        assert [v['id'] for v in units if v['sig'] != old[v['id']]] == [u['id']] and [v['id'] for v in units if 'add' in v] == [u['id']]
+        r = []
+        for x in (None, a):
+            acc = cn.Acc(9); acc.add_table(t, x); r.append(cn.finalise(acc.reduce()))
+        d = r[1]['tree_n'].astype(np.int64) - r[0]['tree_n'].astype(np.int64)
+        assert d.sum() == 2 and set(r[0]['id'][d > 0].tolist()) == set(cn.parent_ids(a['cell'], 9).tolist())
+        assert (r[1]['tree_hh'].astype(np.int64) - r[0]['tree_hh']).sum() == 2 and np.array_equal(r[0]['n_cells'], r[1]['n_cells'])
+    finally:
+        cn._added = real
 
 
 def test_units_match_single_pass():
@@ -135,7 +175,7 @@ def test_units_match_single_pass():
         else:
             ch, _ = ca.chunks_for_r10(u['r10s'])
         if ch:
-            acc.add_table(ca.gather(ch, None))
+            acc.add_table(ca.gather(ch, None), u.get('add'))
     ref = acc.reduce(); sref = acc.stands.reduce()
     d = Path(tempfile.mkdtemp(prefix='nat_parts_'))
     try:

@@ -597,6 +597,26 @@ def _shift_twins(rows, v: list, dt) -> dict:
     return out
 
 
+_nat: dict = {'stamp': None, 'rows': None, 'tok': ''}
+NAT_DT = np.dtype([('cell', '<u8'), ('x', '<i4'), ('y', '<i4'), ('word', '<u4'), ('kg', '<u4')])
+
+
+def national() -> tuple:
+    """(rows, token): every added tree for the national tree sums, by target cell; the word is relative to that
+    cell.  ``kg`` = the file that measured it.  Cached by file stamp; no store -> no rows, token ''."""
+    st = tuple((q.stat().st_mtime_ns, q.stat().st_size) for q in (DB_PATH, Path(f'{DB_PATH}-wal')) if q.exists())
+    if st != _nat['stamp']:
+        c = _conn(); r = []
+        if c is not None:
+            for t in TABLES:
+                if c.execute("SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone():
+                    r += [tuple(v) for v in c.execute(f"SELECT cell, x, y, word, kg FROM {t} WHERE verdict='add'")]
+            c.close()
+        a = np.array([(i & 0xFFFFFFFFFFFFFFFF, x, y, w & 0xFFFFFFFF, k) for i, x, y, w, k in r], NAT_DT); a.sort(order=('cell', 'x', 'y', 'word', 'kg'))
+        _nat.update(stamp=st, rows=a, tok=hashlib.sha1(a.tobytes()).hexdigest()[:12] if a.size else '')
+    return _nat['rows'], _nat['tok']
+
+
 def totals(con=None) -> dict:
     con = con or _conn()
     if con is None:

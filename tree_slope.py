@@ -30,6 +30,7 @@ Flags: one machine report per res-12 cell with a high-risk apex >= FLAG_MIN_H in
 apices of that cell count as ``low`` again.  The QC ledger carries one ``height_slope`` row per KG.
 
     python3 tree_slope.py --sync [--budget-s 3000]                     # run records + flags; local data only
+    python3 tree_slope.py --topup --budget-s 900                       # hourly timer: moved / new trees, <= 40 MB
     python3 tree_slope.py --plan                                       # what --measure would read; no network
     python3 tree_slope.py --measure --max-mb 100                       # stage 2, tallest KGs first, resumable
     python3 tree_slope.py --install peer.sqlite                        # take over measurements made on a peer
@@ -63,6 +64,7 @@ MED_LOSS, MED_SLOPE = 5.0, 52.0
 T_MED, T_HIGH = 58, 64          # deg: stage-1 classes on the cell slope_p90 (255 = unknown -> not rated)
 BAND = (52, 76)                 # deg: stage 1 is uncertain here -> stage 2 (outside it both agree)
 WIDE = (46, 255)                # deg: the national run (tree_slope_build); holds 99.8 % of all 1 m-high trees, any height
+LOW_H = 3.0                     # m: smallest tree of the national run and of the hourly top-up
 EXC_MIN_H = 45.0                # m: measured trees listed one by one for consumers of the bins (lower ones: millions)
 LOSS_AT = ((5, 15, 25, 35, 45, 55, 65, 75, 85), (0.5, 1.0, 1.5, 2.2, 3.0, 4.5, 6.5, 13.8, 29.0))    # median loss (m) per cell slope
 SOURCES = ('cell_slope', 'dtm_1m')
@@ -528,6 +530,11 @@ def classes(d: dict) -> np.ndarray:
     return classify(*dequantise(d['loss'], d['range4'], d['slope15']))
 
 
+def _band(min_h: float) -> tuple:
+    """Cell slopes whose apices are measured: the national run (trees from ``LOW_H`` up) reads every steep cell."""
+    return WIDE if min_h <= LOW_H else BAND
+
+
 def write(kg: str, t: dict, m: dict, info: dict, t0: float, flags: bool = True) -> dict:
     """Store measurements ``m`` + the run record over the apices ``t`` (x, y, h, s90)."""
     import tile_index
@@ -536,7 +543,7 @@ def write(kg: str, t: dict, m: dict, info: dict, t0: float, flags: bool = True) 
     f = np.flatnonzero(t['h'] >= info['min_h']); x, y, h, s90 = (np.asarray(t[c])[f] for c in ('x', 'y', 'h', 's90'))
     r = _combine({'key': key, **m, 'risk': classes(m)}, x, y, s90)
     risk = r['risk']; ok = h[risk != HIGH]
-    k = np.isin(keys_of(x, y), key); band = (s90 >= BAND[0]) & (s90 < BAND[1])
+    k = np.isin(keys_of(x, y), key); lo, hi = _band(info['min_h']); band = (s90 >= lo) & (s90 < hi)
     row = {'kg': kg, 'digest': _digest(kg), 'metric': METRIC_ID, 'rule': RULE_ID, 'dataset': str(tile_index.DEFAULT_DATASET),
            'n': int(h.size), 'n_medium': int((risk == MEDIUM).sum()), 'n_high': int((risk == HIGH).sum()), 'n_measured': int(k.sum()),
            'n_open': int((band & ~k).sum()), 'h_max': float(h.max()) if h.size else None, 'h_max_ok': float(ok.max()) if ok.size else None,
@@ -833,6 +840,16 @@ def plan(min_h: float = MIN_H, kgs=None) -> dict:
     return dict(o, mb=round(o['mb'], 1))
 
 
+def topup(budget_s: float = 900.0, max_mb: float = 40.0, flags: bool = True, quiet: bool = False) -> dict:
+    """Hourly: moved and new trees get their 1 m measurement.  A KG is due when its file, position frame or rule
+    changed, or when a steep tree without a measurement is left; everything already measured is kept by its
+    position on the ground, so only blocks under the missing trees are read, at most ``max_mb`` per run (the rest
+    waits for the next hour and carries the cell-slope rating meanwhile).  Without a national store: run records only."""
+    if any(r['min_h'] <= LOW_H for r in runs()):
+        return sync(LOW_H, budget_s, flags, max_mb, True, quiet)
+    return sync(MIN_H, budget_s, flags, quiet=quiet)
+
+
 def sync(min_h: float = MIN_H, budget_s: float = 3000.0, flags: bool = True, max_mb: float | None = None, measure: bool = False, quiet: bool = False) -> dict:
     """Bring the run records (and with ``measure`` the 1 m metrics) up to date, tallest KG first.  Resumable."""
     t0 = time.time(); todo = pending(min_h, measure); n = 0; mb = 0.0; hi = 0; R = Rasters() if todo and measure else None; down = 0
@@ -843,7 +860,7 @@ def sync(min_h: float = MIN_H, budget_s: float = 3000.0, flags: bool = True, max
             try:
                 if R is not None and len(R.ds) > 8:
                     R.close()
-                r = rate_kg(kg, min_h, rasters=R, flags=flags) if measure else sync_kg(kg, min_h, flags)
+                r = rate_kg(kg, min_h, rasters=R, flags=flags, band=_band(min_h)) if measure else sync_kg(kg, min_h, flags)
                 down = 0
             except Exception as e:  # noqa: BLE001
                 print(f'tree_slope {kg}: {type(e).__name__}: {e}', flush=True); down += 1
@@ -866,7 +883,7 @@ def install(path, flags: bool = True, quiet: bool = True) -> dict:
     c = _conn(path=path); out = {'installed': 0, 'same': 0, 'measurements': 0, 'dropped': 0, 'refused': []}
     have = {r['kg']: r for r in runs()}
     for (kg,) in c.execute('SELECT kg FROM kg WHERE length(data)>0 ORDER BY kg').fetchall():
-        metric, sig, b = c.execute('SELECT metric, sig, data FROM kg WHERE kg=?', (kg,)).fetchone()
+        metric, sig, b, lo = c.execute('SELECT metric, sig, data, min_h FROM kg WHERE kg=?', (kg,)).fetchone()
         dig = _digest(kg); r = have.get(kg)
         if metric != METRIC_ID or dig is None:
             out['refused'].append(kg)
@@ -876,7 +893,7 @@ def install(path, flags: bool = True, quiet: bool = True) -> dict:
             continue
         t = _todo(kg, 0.0, full=True); t['all_keys'] = True; d = unpack(b); o = _kept(t)
         k = np.isin(d['key'], t['key']); new = k & ~np.isin(d['key'], o['key'])
-        write(kg, t, {q: np.concatenate([o[q], d[q][new]]) for q in o}, {'min_h': MIN_H, 'windows': 0, 'mb': 0.0}, time.time(), flags)
+        write(kg, t, {q: np.concatenate([o[q], d[q][new]]) for q in o}, {'min_h': float(lo), 'windows': 0, 'mb': 0.0}, time.time(), flags)
         out['installed'] += 1; out['measurements'] += int(new.sum()); out['dropped'] += int((~k).sum())
         if not quiet and out['installed'] % 50 == 0:
             print('tree_slope install:', {q: v for q, v in out.items() if q != 'refused'}, flush=True)
@@ -922,6 +939,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--sync', action='store_true', help='run records + flags, local data only')
     ap.add_argument('--measure', action='store_true', help='also measure the uncertain apices on the 1 m BEV DTM')
+    ap.add_argument('--topup', action='store_true', help='hourly: run records + 1 m measurement of moved / new trees')
     ap.add_argument('--kg', nargs='*', default=[]); ap.add_argument('--bbox', help='w,s,e,n (WGS84), with --kg --measure')
     ap.add_argument('--min-h', type=float, default=MIN_H); ap.add_argument('--every', action='store_true', help='measure outside BAND too (calibration)')
     ap.add_argument('--max-mb', type=float); ap.add_argument('--budget-s', type=float, default=3000.0)
@@ -941,6 +959,8 @@ if __name__ == '__main__':
     elif a.kg:
         for k in a.kg:
             print(json.dumps(rate_kg(k, a.min_h, box, flags=not a.no_flags, every=a.every) if a.measure else sync_kg(k, a.min_h, not a.no_flags)), flush=True)
+    elif a.topup:
+        topup(a.budget_s, 40.0 if a.max_mb is None else a.max_mb, not a.no_flags, a.quiet)
     elif a.sync or a.measure:
         sync(a.min_h, a.budget_s, not a.no_flags, a.max_mb, a.measure, a.quiet)
     if a.tree:

@@ -875,7 +875,7 @@ GET|POST /api/v1/trees/hexes                 tree columns per H3 hexagon (res 5.
       NEX1 exactly like /cells/national — "NEX1" · u32 header length · JSON header · columns back to back:
         id       u64  delta-coded (header.ids = "delta_u64": cumulative sum → ascending res-9 ids)
         trees    u32  apices h ≥ 3 m
-        tallest  u8   × 0.25 m (the stored apex step — equals trees.tallest_m of /stats/unit?h3=<id>)
+        tallest  u8   × 0.25 m (the stored apex step — equals trees.tallest_m of /stats/unit?h3=<id>, border trees aside)
         h_sum    u32  × 0.25 m, Σ of the exact apex heights → mean_m = h_sum × 0.25 / trees (exact; round to
                       1 decimal half up = trees.height_mean_m)
         bands    u16 × 12  apices per band, header.bands = ["3_5", … "55_up"], sum + high_risk = trees
@@ -953,8 +953,9 @@ GET /api/v1/trees/bbox?bbox=…[&min_height=3][&max_height=…][&limit=2000][&re
     User-reported species + user-added trees ride along sparsely ("user" / "added" blocks, row keys
     taxon / taxon_n / taxon_v / height_user_m / dbh_cm) only where someone reported one — see #tree-species.
     Measured apices that fall just outside their file's cell set and are no twin of a served tree are
-    ordinary rows here (kg_code = the file that measured them; in no cell figure — off_file=0 leaves them out,
-    = exactly the apex set behind the cells' tree_n / tree_h) — nothing is dropped at
+    ordinary rows here (kg_code = the file that measured them; in no per-cell figure — off_file=0 leaves them out,
+    = exactly the apex set behind the cells' tree_n / tree_h; the national sums /cells/national, /trees/stats, /trees/hexes,
+    /trees/stands and /trees/mosaic do count them, except where no file has a row for the cell) — nothing is dropped at
     a file edge, and they are not reports: never in "added", not in /trees/taxa (machine=1 lists them,
     client_id "auto-rebin:…"). "added" holds only trees people added.
     realistic=1 (default) removes what the height distribution says are not trees: the saturated
