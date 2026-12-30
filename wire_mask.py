@@ -2,14 +2,16 @@
 
 A wire is a ridge 1-2 px wide, so it vanishes under a 5 x 5 m opening; a crown does not.  ``thin`` = surface minus
 opening = height of the ridge above what lies right beside it (no terrain model needed).  A pixel counts as wire when
-  1. it lies in the corridor of a known line (OpenStreetMap power line / cableway: only WHERE to look) or in a substation,
-  2. thin >= 2 m,
+  1. it lies in the corridor of a known line (OpenStreetMap power line / cableway: only WHERE to look);
+     substations are left out: there the rule took 12 % of the trees of comparison areas,
+  2. thin >= 2 m, and nothing but air below: under an 11 x 11 m opening the ridge is not much higher (thin >= 70 % of that).
+     Tops of a hedge or a wood stand on a body of canopy and fail this,
   3. along the line, over 61 m, at least 60 % of the metres have a thin pixel (+-1 px) of similar height (>= 60 %):
      single trees fail this, but rows of narrow spruce tops sometimes pass, therefore
   4. each stretch (<= 100 m) has to prove itself against its own surroundings: the same test on parallel strips beside
      the line, clear of every other known line, must give <= 5 % of the pixels.  In forest most stretches fail; there
      nothing is hidden.  Rule #1 of ``ne_linear`` holds: rather a wire left in than a tree taken out.
-     Thin pixels may fill at most 25 % of the strip: in a dense thicket they fill 30 % and more, and any line through it
+     Thin pixels (before test 2) may fill at most 30 % of the strip: in a dense thicket they fill more, and any line through it
      looks covered.
   5. in a proven stretch gappy wires count too (50 %), if that wider test also stays clean beside the line.
 Built once on a VM (``--build``), no apices needed; the primary compares its apices with the mask (``ne_linear``), so
@@ -33,16 +35,15 @@ import numpy as np
 ALGO = 'wm-1'
 U = 1024                        # m, unit
 HALF = {'line': 22, 'minor_line': 8, 'aerialway': 8}      # m, corridor half-width: outer conductor + map error
-LAYERS = ('line', 'minor_line', 'aerialway', 'substation')
+LAYERS = ('line', 'minor_line', 'aerialway')
 AERIAL = {'cable_car', 'gondola', 'chair_lift', 'mixed_lift', 'drag_lift', 't-bar', 'j-bar', 'platter', 'goods'}
-SUB_MIN_M2 = 1000.0             # smaller substations are kiosks
-OPEN = 5                        # px
+OPEN, BODY, AIR = 5, 11, 0.7    # px, px; thin / height over the wider opening at least
 THIN_MIN = 2.0                  # m
 ALONG = 61                      # m
 STRICT, WIDE = (0.6, 0.6), (0.5, 0.5)     # (share of metres covered, similar height)
 BESIDE = (45, -45, 70, -70, 95, -95)      # m, side strips: the two nearest clear ones
 CLEAN, DENSE = 0.05, 1.0        # side pixels / own pixels at most; own pixels per metre at least
-FILL = 0.25                     # thin pixels / strip area at most
+FILL = 0.30                     # thin pixels / strip area at most
 LEVELS = tuple(1.2 * 1.25 ** i for i in range(18))        # m, steps of "similar height"
 MARGIN = 160                    # px around a unit: side strips + run along the line
 NEAR, SHARE = 2, 0.6            # apex rule: thin >= SHARE * h within NEAR px
@@ -50,14 +51,16 @@ NEAR, SHARE = 2, 0.6            # apex rule: thin >= SHARE * h within NEAR px
 
 # === SECTION: rule (pure) ===
 
-def thin(d: np.ndarray) -> np.ndarray:
+def thin(d: np.ndarray, raw: bool = False):
+    """Height of the ridges, 0 where canopy lies below; ``raw``: also the picture before that second test (for FILL)."""
     from scipy.ndimage import grey_opening
     ok = np.isfinite(d)
     if not ok.any():
-        return np.zeros(d.shape, np.float32)
-    d = np.where(ok, d, np.nan)
-    lo = np.where(ok, d, 1e6); t = np.where(ok, d, 0) - np.where(ok, grey_opening(lo, (OPEN, OPEN)), 0)      # a hole never lowers its rim
-    return np.where(ok & (t < 200) & (t > 0), t, 0).astype(np.float32)
+        return (np.zeros(d.shape, np.float32),) * 2 if raw else np.zeros(d.shape, np.float32)
+    lo = np.where(ok, d, 1e6); z = np.where(ok, d, 0)                            # a hole never lowers its rim
+    t, w = (np.where(ok, z - np.where(ok, grey_opening(lo, (q, q)), 0), 0) for q in (OPEN, BODY))
+    t = np.where((t < 200) & (t > 0), t, 0).astype(np.float32); air = np.where(t >= AIR * w, t, 0)
+    return (air, t) if raw else air
 
 
 def strip(th: np.ndarray, x0: float, y1: float, a, b, half: float, rule: tuple = STRICT) -> tuple:
@@ -87,13 +90,13 @@ def _apart(a, b, c, d) -> float:
     return float(np.sqrt(((p[:, None] - q[None]) ** 2).sum(-1).min()))
 
 
-def proven(th: np.ndarray, x0: float, y1: float, a, b, c: str, lines: list) -> tuple:
+def proven(th: np.ndarray, x0: float, y1: float, a, b, c: str, lines: list, raw: np.ndarray) -> tuple:
     """(row, col) of the wire pixels of one stretch, empty unless it stands out from its surroundings (rule 4, 5)."""
     none = np.zeros(0, int), np.zeros(0, int); L = float(np.hypot(*(b - a)))
     if L < 1:
         return none
     r, k = strip(th, x0, y1, a, b, HALF[c])
-    if r.size < DENSE * L or strip(th, x0, y1, a, b, HALF[c], (0, 1e-9))[0].size > FILL * (L + ALONG) * (2 * HALF[c] + 3):
+    if r.size < DENSE * L or strip(raw, x0, y1, a, b, HALF[c], (0, 1e-9))[0].size > FILL * (L + ALONG) * (2 * HALF[c] + 3):
         return none
     n = np.array([-(b - a)[1], (b - a)[0]]) / L; mid = (a + b) / 2; side = []
     near = [(p, q, o) for p, q, o in lines if np.hypot(*((p + q) / 2 - mid)) < 260]
@@ -128,22 +131,12 @@ def on_wire(get, x, y, h) -> np.ndarray:
 
 # === SECTION: lines ===
 
-def pieces(path) -> tuple:
-    """Overpass JSON -> ({unit: [(a, b, layer)]}, {unit: [polygon]}) in EPSG:3035, pieces <= 100 m."""
+def pieces(path) -> dict:
+    """Overpass JSON -> {unit: [(a, b, layer)]} in EPSG:3035, pieces <= 100 m."""
     from pyproj import Transformer
-    from shapely.geometry import Polygon
-    f = Transformer.from_crs(4326, 3035, always_xy=True); seg = {}; pol = {}
+    f = Transformer.from_crs(4326, 3035, always_xy=True); seg = {}
     for w in json.load(open(path))['elements']:
         t = w['tags']; p = t.get('power'); g = np.array(f.transform([q['lon'] for q in w['geometry']], [q['lat'] for q in w['geometry']])).T
-        if p == 'substation':
-            if len(g) >= 4:
-                a = Polygon(g).buffer(0)
-                if a.area >= SUB_MIN_M2:
-                    x0, y0, x1, y1 = a.bounds
-                    for i in range(int(x0 // U), int(x1 // U) + 1):
-                        for j in range(int(y0 // U), int(y1 // U) + 1):
-                            pol.setdefault((i, j), []).append(a)
-            continue
         c = p if p in ('line', 'minor_line') else 'aerialway' if t.get('aerialway') in AERIAL else None
         if c is None:
             continue
@@ -154,10 +147,10 @@ def pieces(path) -> tuple:
                 for i in range(int((min(s[0], e[0]) - w_) // U), int((max(s[0], e[0]) + w_) // U) + 1):
                     for j in range(int((min(s[1], e[1]) - w_) // U), int((max(s[1], e[1]) + w_) // U) + 1):
                         seg.setdefault((i, j), []).append((s, e, c))
-    return seg, pol
+    return seg
 
 
-def surface(R, box, seg, pol) -> np.ndarray:
+def surface(R, box, seg) -> np.ndarray:
     """DSM of the unit + margin, read only where a corridor runs (64 m steps; blocks stay in the RAM cache)."""
     S = 64; x0, y0, x1, y1 = box; n = (x1 - x0 + S - 1) // S; need = np.zeros((n, n), bool)
     for a, b, c in seg:
@@ -165,8 +158,6 @@ def surface(R, box, seg, pol) -> np.ndarray:
         for f in np.linspace(0, 1, int(L // 32) + 2):
             p = a + (b - a) * f; q = [int(v) for v in ((p[0] - g - x0) // S, (p[0] + g - x0) // S, (y1 - p[1] - g) // S, (y1 - p[1] + g) // S)]
             need[max(q[2], 0):max(q[3] + 1, 0), max(q[0], 0):max(q[1] + 1, 0)] = True
-    for a in pol:
-        bx = a.bounds; need[max(int((y1 - bx[3] - 8) // S), 0):max(int((y1 - bx[1] + 8) // S) + 1, 0), max(int((bx[0] - 8 - x0) // S), 0):max(int((bx[2] + 8 - x0) // S) + 1, 0)] = True
     out = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
     for r in range(n):
         c = 0
@@ -186,18 +177,13 @@ def surface(R, box, seg, pol) -> np.ndarray:
     return out
 
 
-def unit(R, i: int, j: int, seg, pol, others=()) -> tuple:
+def unit(R, i: int, j: int, seg, others=()) -> tuple:
     """(u8 raster U x U: thin height in m, 0 = no wire; pixels per layer)."""
     box = (i * U - MARGIN, j * U - MARGIN, (i + 1) * U + MARGIN, (j + 1) * U + MARGIN)
-    th = thin(surface(R, box, seg, pol)); m = np.zeros(th.shape, np.uint8); n = dict.fromkeys(LAYERS, 0)
+    th, raw = thin(surface(R, box, seg), True); m = np.zeros(th.shape, np.uint8); n = dict.fromkeys(LAYERS, 0)
     lines = [*seg, *others]
     for a, b, c in seg:
-        r, k = proven(th, box[0], box[3], a, b, c, lines); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(th[r, k]), 1, 255)
-    if pol:
-        from rasterio.features import rasterize
-        from rasterio.transform import from_origin
-        p = rasterize([(a, 1) for a in pol], th.shape, transform=from_origin(box[0], box[3], 1, 1)).astype(bool) & (th >= THIN_MIN) & (m == 0)
-        n['substation'] = int(p.sum()); m[p] = np.clip(np.round(th[p]), 1, 255)
+        r, k = proven(th, box[0], box[3], a, b, c, lines, raw); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(th[r, k]), 1, 255)
     return m[MARGIN:-MARGIN, MARGIN:-MARGIN], n
 
 
@@ -274,13 +260,13 @@ _W: dict = {}
 
 def _work(a):
     import tree_slope
-    k, seg, pol = a
+    k, seg = a
     if 'R' not in _W:
         os.environ.setdefault('GDAL_CACHEMAX', '128'); _W['R'] = tree_slope.Rasters()
     if len(_W['R'].ds) > 6:
         _W['R'].close()
     try:
-        m, n = unit(_W['R'], *k, seg, pol)
+        m, n = unit(_W['R'], *k, seg)
         return k, int((m > 0).sum()), n, pack(m), None
     except Exception as e:  # noqa: BLE001 — stays open, the next run takes it
         return k, 0, {}, b'', f'{type(e).__name__}: {e}'
@@ -288,7 +274,7 @@ def _work(a):
 
 def build(lines, workers: int = 3, limit: int | None = None) -> bool:
     import multiprocessing as mp
-    seg, pol = pieces(lines); c = _conn(True); keys = sorted(set(seg) | set(pol), key=lambda k: (k[0] // 8, k[1] // 8, k))
+    seg = pieces(lines); c = _conn(True); keys = sorted(seg, key=lambda k: (k[0] // 8, k[1] // 8, k))
     old = dict(c.execute('SELECT k, v FROM meta'))
     if old.get('algo', ALGO) != ALGO:
         raise SystemExit(f'store of {old["algo"]}: move it away first')
@@ -296,9 +282,9 @@ def build(lines, workers: int = 3, limit: int | None = None) -> bool:
     with c:
         c.executemany('INSERT OR REPLACE INTO meta VALUES (?,?)', [('algo', ALGO), ('units_total', str(len(keys))), ('lines', f'OpenStreetMap contributors (ODbL), {src}'),
                       ('surface', 'BEV ALS DSM 1 m (CC BY 4.0)')])
-    have = set(c.execute('SELECT i, j FROM unit')); todo = [(k, seg.get(k, []), pol.get(k, [])) for k in keys if k not in have][:limit]
+    have = set(c.execute('SELECT i, j FROM unit')); todo = [(k, seg[k]) for k in keys if k not in have][:limit]
     # high-voltage lines first: most of the false trees
-    todo.sort(key=lambda t: not any(s[2] == 'line' for s in t[1]) and not t[2]); t0 = time.time(); bad = 0; px = 0
+    todo.sort(key=lambda t: not any(s[2] == 'line' for s in t[1])); t0 = time.time(); bad = 0; px = 0
     print(f'{len(keys)} units, {len(todo)} to do', flush=True)
     with mp.get_context('spawn').Pool(workers, maxtasksperchild=400) as pool:
         for q, (k, n, by, b, err) in enumerate(pool.imap_unordered(_work, todo, 4), 1):

@@ -39,10 +39,10 @@ def test_wires_yes_trees_no():
     big = [(X0 + q, int(Y0 + 500 + .1 * q + d), float(h), 4.0) for q, d, h in zip(a, rng.integers(-18, 19, a.size), rng.uniform(8, 25, a.size))]
     young = [(X0 + q, int(Y0 + 500 + .1 * q + 15), 4.0, 1.5) for q in range(70, 960, 40)]      # thin crowns, one every 40 m
     get = lambda m: (lambda i, j: m if (i, j) == (I, J) else None)                             # noqa: E731
-    m, n = W.unit(Scene(big + young, wires=False), I, J, SEG, [])
+    m, n = W.unit(Scene(big + young, wires=False), I, J, SEG)
     x, y, h = (np.array(v) for v in zip(*[t[:3] for t in big + young])); y = y + 1            # served y = north edge of the pixel
     assert not W.on_wire(get(m), x, y, h).any(), 'a tree was taken for a wire'
-    m, n = W.unit(Scene(), I, J, SEG, []); assert n['line'] > 2000 and m.max() <= 13
+    m, n = W.unit(Scene(), I, J, SEG); assert n['line'] > 2000 and m.max() <= 13
     wx = np.arange(X0 + 40, X0 + 980, 5); wy = np.floor(Y0 + 505 + .1 * (wx - X0)).astype(int) + 1; wh = 8 + 4 * ((wx - X0) % 300 / 150.0 - 1) ** 2
     assert W.on_wire(get(m), wx, wy, wh).mean() > .97                                          # parallel conductors: the old rule skips them
     assert W.on_wire(get(m), wx + 2, wy - 1, wh).mean() > .9                                   # position 1-2 m off (tile overlap)
@@ -52,17 +52,29 @@ def test_wires_yes_trees_no():
 
 def test_a_wood_is_no_wire():
     rng = np.random.default_rng(3); q = [(int(X0 + a), int(Y0 + b), float(h), 1.5) for a, b, h in zip(rng.integers(0, 1000, 9000), rng.integers(440, 680, 9000), rng.uniform(8, 14, 9000))]
-    m, n = W.unit(Scene(q, wires=False), I, J, SEG, []); assert n['line'] == 0, n            # narrow tops everywhere: also beside the line
+    m, n = W.unit(Scene(q, wires=False), I, J, SEG); assert n['line'] == 0, n            # narrow tops everywhere: also beside the line
 
 
 def test_a_thicket_beside_a_field_is_no_wire():
     rng = np.random.default_rng(4); q = [(int(X0 + a), int(Y0 + 500 + .1 * a + b), float(h), 1.5) for a, b, h in zip(rng.integers(0, 1000, 9000), rng.integers(-20, 24, 9000), rng.uniform(4, 9, 9000))]
-    m, n = W.unit(Scene(q, wires=False), I, J, SEG, []); assert n['line'] == 0, n            # KG 01705: the side strips lie on the open field
+    m, n = W.unit(Scene(q, wires=False), I, J, SEG); assert n['line'] == 0, n            # KG 01705: the side strips lie on the open field
     old = W.FILL; W.FILL = 9
     try:
-        assert W.unit(Scene(q, wires=False), I, J, SEG, [])[1]['line'] > 1000               # it is this limit that stops it
+        assert W.unit(Scene(q, wires=False), I, J, SEG)[1]['line'] > 1000               # it is this limit that stops it
     finally:
         W.FILL = old
+
+
+def test_a_hedge_along_the_line_is_no_wire():
+    rng = np.random.default_rng(5); a = np.arange(0, 1000, 3)                                 # windbreak 9 m wide: body 6 m, tops 8-10 m (KG 05020, 30120)
+    b = np.arange(1000); q = [(int(X0 + v), int(Y0 + 510 + .1 * v + o), 12.0, 3.0) for v in a for o in (-3, 0, 3)]
+    q += [(int(X0 + v), int(Y0 + 510 + .1 * v), float(h), 1.0) for v, h in zip(b[b % 4 > 0], rng.uniform(15, 17, 750))]
+    old = W.AIR, W.FILL; W.FILL = 9
+    try:
+        assert W.unit(Scene(q, wires=False), I, J, SEG)[1]['line'] == 0
+        W.AIR = 0; assert W.unit(Scene(q, wires=False), I, J, SEG)[1]['line'] > 500          # it is the wider opening that stops it
+    finally:
+        W.AIR, W.FILL = old
 
 
 def test_holes_and_outside():
@@ -100,8 +112,8 @@ def test_lines():
     box = [{'lon': 15 + a, 'lat': 48 + b} for a, b in ((0, 0), (.001, 0), (.001, .001), (0, .001), (0, 0))]
     p.write_text(json.dumps({'elements': [{'tags': {'power': 'line'}, 'geometry': g}, {'tags': {'aerialway': 'station'}, 'geometry': g},
                                           {'tags': {'aerialway': 'gondola'}, 'geometry': g}, {'tags': {'power': 'substation'}, 'geometry': box}]}))
-    seg, pol = W.pieces(p); s = [q for v in seg.values() for q in v]
-    assert {q[2] for q in s} == {'line', 'aerialway'} and max(np.hypot(*(b - a)) for a, b, _ in s) <= 100 and sum(map(len, pol.values())) >= 1
+    seg = W.pieces(p); s = [q for v in seg.values() for q in v]
+    assert {q[2] for q in s} == {'line', 'aerialway'} and max(np.hypot(*(b - a)) for a, b, _ in s) <= 100
 
 
 if __name__ == '__main__':
