@@ -99,6 +99,9 @@ def _job(kg: str):
     import time
     import tree_slope as ts
     if not _W:
+        import os
+        import raster_io        # noqa: F401 — sets the GDAL environment; then smaller caches, there are several workers
+        os.environ.update(GDAL_CACHEMAX='192', VSI_CACHE_SIZE=str(16 << 20))
         _W['pub'] = ts.SRC = Public(); _W['ras'] = ts.Rasters()
     R = _W['ras']
     if len(R.ds) > 8:
@@ -119,7 +122,7 @@ def run(workers: int = 2, kgs=None, max_n: int | None = None) -> dict:
     done = {r['kg'] for r in ts.runs() if r['min_h'] <= MIN_H and r['metric'] == ts.METRIC_ID}
     al = kgs or _codes(); todo = [k for k in al if k not in done][:max_n]; t0 = time.time(); n = bad = row = 0; tot = {'n': 0, 'n_measured': 0, 'mb': 0.0}
     ts._conn(True).close(); print(f'tree_slope_build: {len(al)} KGs, {len(todo)} to do', flush=True)
-    with mp.get_context('spawn').Pool(workers) as pool:
+    with mp.get_context('spawn').Pool(workers, maxtasksperchild=25) as pool:
         for kg, r, err in pool.imap_unordered(_job, todo, chunksize=4):      # neighbours share raster blocks
             if err:
                 bad += 1; row += 1; print(f'{kg}: {err}', flush=True)

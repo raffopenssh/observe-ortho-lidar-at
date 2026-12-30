@@ -119,7 +119,8 @@ def _read(box) -> np.ndarray | None:
     if not tile_index.find_tiles_for_bbox(*box):
         return None
     if _R is None:
-        _R = tree_slope.Rasters()
+        import raster_io        # noqa: F401 — sets the GDAL environment; then smaller caches, there are several workers
+        os.environ.update(GDAL_CACHEMAX='192', VSI_CACHE_SIZE=str(16 << 20)); _R = tree_slope.Rasters()
     if len(_R.ds) > 6:
         _R.close()
     return _R.read('DTM', box)
