@@ -40,7 +40,7 @@ AERIAL = {'cable_car', 'gondola', 'chair_lift', 'mixed_lift', 'drag_lift', 't-ba
 OPEN, BODY, AIR = 5, 11, 0.7    # px, px; thin / height over the wider opening at least
 THIN_MIN = 2.0                  # m
 ALONG = 61                      # m
-STRICT, WIDE = (0.6, 0.6), (0.5, 0.5)     # (share of metres covered, similar height)
+STRICT, WIDE, ANY = (0.6, 0.6), (0.5, 0.5), (0, 1e-9)     # (share of metres covered, similar height)
 BESIDE = (45, -45, 70, -70, 95, -95)      # m, side strips: the two nearest clear ones
 CLEAN, DENSE = 0.05, 1.0        # side pixels / own pixels at most; own pixels per metre at least
 FILL = 0.30                     # thin pixels / strip area at most
@@ -90,15 +90,18 @@ def _apart(a, b, c, d) -> float:
     return float(np.sqrt(((p[:, None] - q[None]) ** 2).sum(-1).min()))
 
 
-def proven(th: np.ndarray, x0: float, y1: float, a, b, c: str, lines: list, raw: np.ndarray) -> tuple:
-    """(row, col) of the wire pixels of one stretch, empty unless it stands out from its surroundings (rule 4, 5)."""
-    none = np.zeros(0, int), np.zeros(0, int); L = float(np.hypot(*(b - a)))
-    if L < 1:
-        return none
+def wirelike(th: np.ndarray, raw: np.ndarray, x0: float, y1: float, a, b, c: str):
+    """Rule 1-3 and FILL on the line itself: (row, col) or None.  Needs no side strips; most stretches end here."""
+    L = float(np.hypot(*(b - a)))
+    if L < 1 or strip(th, x0, y1, a, b, HALF[c], ANY)[0].size < DENSE * L or strip(raw, x0, y1, a, b, HALF[c], ANY)[0].size > FILL * (L + ALONG) * (2 * HALF[c] + 3):
+        return None
     r, k = strip(th, x0, y1, a, b, HALF[c])
-    if r.size < DENSE * L or strip(raw, x0, y1, a, b, HALF[c], (0, 1e-9))[0].size > FILL * (L + ALONG) * (2 * HALF[c] + 3):
-        return none
-    n = np.array([-(b - a)[1], (b - a)[0]]) / L; mid = (a + b) / 2; side = []
+    return (r, k) if r.size >= DENSE * L else None
+
+
+def beside(a, b, c: str, lines: list) -> list:
+    """The two nearest side strips clear of every known line."""
+    n = np.array([-(b - a)[1], (b - a)[0]]) / float(np.hypot(*(b - a))); mid = (a + b) / 2; side = []
     near = [(p, q, o) for p, q, o in lines if np.hypot(*((p + q) / 2 - mid)) < 260]
     for off in BESIDE:
         p, q = a + n * off, b + n * off
@@ -106,10 +109,16 @@ def proven(th: np.ndarray, x0: float, y1: float, a, b, c: str, lines: list, raw:
             side.append((p, q))
             if len(side) == 2:
                 break
-    if not side or max(strip(th, x0, y1, p, q, HALF[c])[0].size for p, q in side) > CLEAN * r.size:
+    return side
+
+
+def proven(th: np.ndarray, x0: float, y1: float, a, b, c: str, lines: list, raw: np.ndarray) -> tuple:
+    """(row, col) of the wire pixels of one stretch, empty unless it stands out from its surroundings (rule 4, 5)."""
+    none = np.zeros(0, int), np.zeros(0, int); own = wirelike(th, raw, x0, y1, a, b, c); side = beside(a, b, c, lines) if own else []
+    if not side or max(strip(th, x0, y1, p, q, HALF[c])[0].size for p, q in side) > CLEAN * own[0].size:
         return none
     w = strip(th, x0, y1, a, b, HALF[c], WIDE)
-    return w if max(strip(th, x0, y1, p, q, HALF[c], WIDE)[0].size for p, q in side) <= CLEAN * w[0].size else (r, k)
+    return w if max(strip(th, x0, y1, p, q, HALF[c], WIDE)[0].size for p, q in side) <= CLEAN * w[0].size else own
 
 
 def on_wire(get, x, y, h) -> np.ndarray:
@@ -150,40 +159,65 @@ def pieces(path) -> dict:
     return seg
 
 
-def surface(R, box, seg) -> np.ndarray:
-    """DSM of the unit + margin, read only where a corridor runs (64 m steps; blocks stay in the RAM cache)."""
-    S = 64; x0, y0, x1, y1 = box; n = (x1 - x0 + S - 1) // S; need = np.zeros((n, n), bool)
-    for a, b, c in seg:
-        L = float(np.hypot(*(b - a))); g = HALF[c] + 95 + 8
-        for f in np.linspace(0, 1, int(L // 32) + 2):
-            p = a + (b - a) * f; q = [int(v) for v in ((p[0] - g - x0) // S, (p[0] + g - x0) // S, (y1 - p[1] - g) // S, (y1 - p[1] + g) // S)]
-            need[max(q[2], 0):max(q[3] + 1, 0), max(q[0], 0):max(q[1] + 1, 0)] = True
-    out = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
-    for r in range(n):
-        c = 0
-        while c < n:
-            if need[r, c]:
-                e = c
-                while e < n and need[r, e]:
-                    e += 1
-                w = (x0 + c * S, max(y1 - (r + 1) * S, y0), min(x0 + e * S, x1), y1 - r * S)
-                try:
-                    out[r * S:r * S + w[3] - w[1], c * S:c * S + w[2] - w[0]] = R.read('DSM', w)
-                except ValueError:                      # no sheet there: outside Austria
-                    pass
-                c = e
-            else:
-                c += 1
-    return out
+S = 64                          # m, read step
+
+
+class Surface:
+    """DSM of a unit + margin, read only where asked (S steps; GDAL keeps the blocks), and its thin picture."""
+
+    def __init__(self, R, box):
+        self.R, self.box = R, box; h, w = box[3] - box[1], box[2] - box[0]
+        self.n = (w + S - 1) // S; self.have = np.zeros((self.n, self.n), bool)
+        self.d = np.full((h, w), np.nan, np.float32); self.th = np.zeros((h, w), np.float32); self.raw = np.zeros((h, w), np.float32)
+
+    def add(self, seg, reach) -> None:
+        """Read all within ``reach`` m of the segments (a, b) and bring ``th`` / ``raw`` up to date."""
+        x0, _, _, y1 = self.box; need = np.zeros_like(self.have); n = self.n
+        for (a, b), g in zip(seg, reach):
+            for f in np.linspace(0, 1, int(np.hypot(*(b - a)) // 32) + 2):
+                p = a + (b - a) * f; q = [int(v) for v in ((p[0] - g - x0) // S, (p[0] + g - x0) // S, (y1 - p[1] - g) // S, (y1 - p[1] + g) // S)]
+                need[max(q[2], 0):max(q[3] + 1, 0), max(q[0], 0):max(q[1] + 1, 0)] = True
+        need &= ~self.have
+        if not need.any():
+            return
+        for r in range(n):
+            c = 0
+            while c < n:
+                if need[r, c]:
+                    e = c
+                    while e < n and need[r, e]:
+                        e += 1
+                    w = (x0 + c * S, max(y1 - (r + 1) * S, self.box[1]), min(x0 + e * S, self.box[2]), y1 - r * S)
+                    try:
+                        self.d[r * S:r * S + w[3] - w[1], c * S:c * S + w[2] - w[0]] = self.R.read('DSM', w)
+                    except ValueError:                  # no sheet there: outside Austria
+                        pass
+                    c = e
+                else:
+                    c += 1
+        self.have |= need; e = 2 * BODY; h, w = self.d.shape                   # what an opening can see
+        t = need.copy(); t[1:] |= need[:-1]; t[:-1] |= need[1:]; u = t.copy(); t[:, 1:] |= u[:, :-1]; t[:, :-1] |= u[:, 1:]; t &= self.have
+        for r in range(0, n, 4):
+            for c in range(0, n, 4):
+                k = np.argwhere(t[r:r + 4, c:c + 4])
+                if k.size:
+                    (r0, c0), (r1, c1) = k.min(0) * S + (r * S, c * S), (k.max(0) + 1) * S + (r * S, c * S)
+                    y, x = max(r0 - e, 0), max(c0 - e, 0); q = thin(self.d[y:min(r1 + e, h), x:min(c1 + e, w)], True); z = np.s_[r0 - y:min(r1, h) - y, c0 - x:min(c1, w) - x]
+                    self.th[r0:r1, c0:c1], self.raw[r0:r1, c0:c1] = q[0][z], q[1][z]
 
 
 def unit(R, i: int, j: int, seg, others=()) -> tuple:
-    """(u8 raster U x U: thin height in m, 0 = no wire; pixels per layer)."""
-    box = (i * U - MARGIN, j * U - MARGIN, (i + 1) * U + MARGIN, (j + 1) * U + MARGIN)
-    th, raw = thin(surface(R, box, seg), True); m = np.zeros(th.shape, np.uint8); n = dict.fromkeys(LAYERS, 0)
-    lines = [*seg, *others]
-    for a, b, c in seg:
-        r, k = proven(th, box[0], box[3], a, b, c, lines, raw); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(th[r, k]), 1, 255)
+    """(u8 raster U x U: thin height in m, 0 = no wire; pixels per layer).  The side strips are read only for
+    stretches that look like a wire: less traffic, same result."""
+    box = (i * U - MARGIN, j * U - MARGIN, (i + 1) * U + MARGIN, (j + 1) * U + MARGIN); m = np.zeros((U + 2 * MARGIN,) * 2, np.uint8)
+    s = Surface(R, box); n = dict.fromkeys(LAYERS, 0); lines = [*seg, *others]; X, Y = box[0], box[3]
+    s.add([(a, b) for a, b, _ in seg], [max(HALF[c] + 2, ALONG // 2 + 1) + 2 * BODY for _, _, c in seg])
+    good = [(a, b, c) for a, b, c in seg if wirelike(s.th, s.raw, X, Y, a, b, c)]
+    if good:
+        side = [(p, q, c) for a, b, c in good for p, q in beside(a, b, c, lines)]
+        s.add([(p, q) for p, q, _ in side], [max(HALF[c] + 2, ALONG // 2 + 1) + 2 * BODY for _, _, c in side])
+    for a, b, c in good:
+        r, k = proven(s.th, X, Y, a, b, c, lines, s.raw); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(s.th[r, k]), 1, 255)
     return m[MARGIN:-MARGIN, MARGIN:-MARGIN], n
 
 
@@ -255,21 +289,32 @@ def status() -> dict:
     return {'ready': True, **m, 'units': n, 'complete': n >= int(m.get('units_total', 1 << 60)), 'pixels': px or 0, 'mb': round((by or 0) / 1e6, 1)}
 
 
-_W: dict = {}
+THREADS = 8                     # per process: most of the time is waiting for the network
+_W = None
 
 
-def _work(a):
+def _one(a):
     import tree_slope
     k, seg = a
-    if 'R' not in _W:
-        os.environ.setdefault('GDAL_CACHEMAX', '128'); _W['R'] = tree_slope.Rasters()
-    if len(_W['R'].ds) > 6:
-        _W['R'].close()
+    if not hasattr(_W, 'R'):
+        _W.R = tree_slope.Rasters()
+    if len(_W.R.ds) > 4:
+        _W.R.close()
     try:
-        m, n = unit(_W['R'], *k, seg)
+        m, n = unit(_W.R, *k, seg)
         return k, int((m > 0).sum()), n, pack(m), None
     except Exception as e:  # noqa: BLE001 — stays open, the next run takes it
         return k, 0, {}, b'', f'{type(e).__name__}: {e}'
+
+
+def _work(chunk):
+    """Neighbouring units side by side in threads (GDAL and scipy release the GIL), one set of handles per thread."""
+    global _W, _POOL
+    if _W is None:
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        os.environ.setdefault('GDAL_CACHEMAX', '192'); _W = threading.local(); _POOL = ThreadPoolExecutor(THREADS)
+    return list(_POOL.map(_one, chunk))
 
 
 def build(lines, workers: int = 3, limit: int | None = None) -> bool:
@@ -286,8 +331,9 @@ def build(lines, workers: int = 3, limit: int | None = None) -> bool:
     # high-voltage lines first: most of the false trees
     todo.sort(key=lambda t: not any(s[2] == 'line' for s in t[1])); t0 = time.time(); bad = 0; px = 0
     print(f'{len(keys)} units, {len(todo)} to do', flush=True)
-    with mp.get_context('spawn').Pool(workers, maxtasksperchild=400) as pool:
-        for q, (k, n, by, b, err) in enumerate(pool.imap_unordered(_work, todo, 4), 1):
+    chunks = [todo[q:q + 4 * THREADS] for q in range(0, len(todo), 4 * THREADS)]
+    with mp.get_context('spawn').Pool(workers, maxtasksperchild=30) as pool:
+        for q, (k, n, by, b, err) in enumerate((r for rs in pool.imap_unordered(_work, chunks) for r in rs), 1):
             if err:
                 bad += 1; print(k, err, flush=True)
             else:
