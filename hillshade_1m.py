@@ -269,12 +269,26 @@ def get(z: int, x: int, y: int) -> bytes | None:
     return r[0] if r else None
 
 
+CACHE = 'public, max-age=31536000, immutable'                  # only for addresses with the current ?v=
+
+
+@functools.lru_cache(4)
+def _version_at(path, mtime):
+    return status().get('version')
+
+
+def _version():
+    p = db_path()
+    return _version_at(str(p), p.stat().st_mtime_ns) if p.exists() else None
+
+
 @functools.lru_cache(256)
 def webp(b: bytes) -> bytes:
-    """The stored tile as WebP for programs without AVIF (QGIS): same picture, about 10 ms, about the same size."""
+    """The stored tile as WebP for programs without AVIF (QGIS): about 10 ms.  Tiles that are mostly level ground go out lossless,
+    because maps raise the contrast there and a second lossy step would show."""
     from PIL import Image
-    im = Image.open(io.BytesIO(b)); o = io.BytesIO()
-    im.convert('RGBA' if 'A' in im.mode else 'RGB').save(o, 'WEBP', quality=75, method=2)
+    im = Image.open(io.BytesIO(b)); o = io.BytesIO(); q = np.asarray(im.convert('LA')); a = q[..., 1] >= 128; flat = a.any() and (abs(q[..., 0][a].astype(int) - 180) <= 8).mean() >= 0.5
+    im.convert('RGBA' if 'A' in im.mode else 'RGB').save(o, 'WEBP', **({'lossless': True, 'quality': 20, 'method': 2} if flat else {'quality': 75, 'method': 2}))
     return o.getvalue()
 
 
@@ -287,7 +301,7 @@ def tile(z, x, y, ext='avif'):
     except sqlite3.Error as e:
         log.warning('hillshade_1m: %s', e); r = jsonify({'error': 'store unavailable'}); r.status_code = 503; r.headers['Retry-After'] = '60'
         return r
-    h = {'Access-Control-Allow-Origin': '*', 'X-Resolution-M': '1', 'Cache-Control': 'public, max-age=604800' if b else 'public, max-age=3600'}
+    h = {'Access-Control-Allow-Origin': '*', 'X-Resolution-M': '1', 'Cache-Control': CACHE if request.args.get('v') == _version() else 'public, max-age=300'}
     if b is None:
         return Response(status=204, headers=h)
     h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('-w' if ext == 'webp' else '') + '"'
@@ -301,7 +315,7 @@ def tilejson():
     base = request.url_root.rstrip('/')
     if request.headers.get('X-Forwarded-Proto') == 'https' and base.startswith('http://'):
         base = 'https://' + base[7:]
-    s = status(); q = f"?v={s['version']}" if s.get('version') else ''         # tiles live 7 days in browsers: a rebuild gets new URLs
+    s = status(); q = f"?v={s['version']}" if s.get('version') else ''         # tiles live a year in browsers: a rebuild gets new URLs
     r = jsonify({'tilejson': '3.0.0', 'name': 'srtm-lidar-at hillshade 1 m', 'scheme': 'xyz', 'format': 'avif', 'tileSize': T,
                  'tiles': [f'{base}/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif{q}'], 'minzoom': ZU, 'maxzoom': Z,
                  'tiles_webp': [f'{base}/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.webp{q}'],

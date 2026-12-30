@@ -995,7 +995,7 @@ GET /tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif
     Same tiles as .webp (QGIS and other programs without AVIF): JSON fields tiles_webp and qgis_uri (ready-made QGIS XYZ source;
     512 px tiles = tilePixelRatio=2, z 12-16).
     Metadata: GET /tiles/hillshade-1m.json; use it when status.ready and status.complete are true. Take the URL from its `tiles`:
-    it ends in ?v=<status.version>, which changes with every rebuild (tiles stay 7 days in a browser).
+    it ends in ?v=<status.version>, which changes with every rebuild (tiles stay a year in a browser).
 GET /tiles/hillshade/{{z}}/{{x}}/{{y}}.png  ·  GET /tiles/slope/{{z}}/{{x}}/{{y}}.png
     256 px XYZ tiles, hillshade z 7–17, slope z 10–17, rendered from the 25 m DTM grid (X-Resolution-M: 25).
     204 = no data in this tile. Cache-Control 1 year, immutable, strong ETag (send
