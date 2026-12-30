@@ -416,6 +416,9 @@ def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = 
     ql = np.full(x.size, NODATA, np.uint8); qr = ql.copy(); qs = ql.copy(); how = np.zeros(x.size, np.uint8); done = np.zeros(x.size, bool)
     wins = windows(x, y, t['read']); row = 0; own = rasters is None
     R = Rasters() if own else rasters
+    if hasattr(R, 'plan'):                  # bev_blocks: downloads run ahead
+        wins.sort(key=lambda w: (-(w[0][1] // TILE_M), w[0][0]))          # along the rows of the sheets: neighbours in one request
+        R.plan([(c, box) for box, _ in wins for c in ('DTM', 'DSM')])
     try:
         for box, g in wins:
             try:

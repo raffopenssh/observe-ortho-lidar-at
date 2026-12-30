@@ -115,13 +115,9 @@ def _job(kg: str, redo: bool = False):
     import time
     import tree_slope as ts
     if not _W:
-        import os
-        import raster_io        # noqa: F401 — sets the GDAL environment; then smaller caches, there are several workers
-        os.environ.update(GDAL_CACHEMAX='192', VSI_CACHE_SIZE=str(16 << 20))
-        _W['pub'] = ts.SRC = Public(); _W['ras'] = ts.Rasters()
+        import bev_blocks
+        _W['pub'] = ts.SRC = Public(); _W['ras'] = bev_blocks.Blocks(threads=8, cache_mb=224)       # per worker
     R = _W['ras']
-    if len(R.ds) > 8:
-        R.close()
     for a in range(3):
         try:
             return kg, ts.rate_kg(kg, MIN_H, rasters=R, flags=False, band=ts.WIDE, redo=redo), None
