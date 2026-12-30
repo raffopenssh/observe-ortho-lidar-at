@@ -8,11 +8,12 @@ Alpha is exactly 0 or 255 (AVIF: lossless alpha), cut on the same outline and th
 |---|---|---|---|
 | Zoom | 7-13 (z 13 = 6.45 m) | 12-16 | 12-16 |
 | Pixels | terrain-RGB, 0.1 m | 6 classes, exact colours | 150 + 40 d / (s + 0.10 m), 0..254 |
-| Stored | lossless WebP | lossless WebP | AVIF q45 |
-| Also served | PNG, from the stored tile | - | WebP, from the stored tile |
+| Stored and served | lossless WebP | lossless WebP | WebP q30 (3-5 greys from the exact value) |
+
+One WebP per tile; `tiles` and `tiles_webp` hold the same address.  Year-long caching only with the current `?v=`.
 
 * **Filters run on the 1 m grid (EPSG:3035)**, 48 m margin, then bilinear to z 16. A value does not depend on the window: no seams
-  (test_no_seams). AVIF adds about 3.5 grey levels at tile edges, as in every lossy tileset; not visible.
+  (test_no_seams). Lossy WebP makes steps at tile edges 1.5-2 times those inside; not visible at normal contrast.
 * **d** = DTM minus its mean in a disc of 9 m radius, **s** = RMS of d in a disc of 36 m radius. Pixels without data do not count.
 * **Floor 0.10 m**: with 0.05 plough lines fill the plains, with 0.20 fine tracks fade (30 Dec 2026, three sample areas).
 * **slope**: Horn 3x3 on the 1 m DTM; degrees are averaged for lower zooms, then classified.
@@ -20,12 +21,32 @@ Alpha is exactly 0 or 255 (AVIF: lossless alpha), cut on the same outline and th
   The 2 m overviews (`SRC_HEIGHT = 'DTM/1'`): 0.04 and 0.12 m, 3.5 times the download.
 * Transparent height pixels carry the colour of 0 m. Test alpha first.
 
+## Flat tiles of hillshade-1m
+
+AVIF q45 leaves 1-3 greys of error, which shows on plains when a map raises the contrast. `terrain_tiles` shades flat tiles again in the
+same read and stores them in `data/hillshade_flat.sqlite` with 99 % of the pixels within 1 grey (99.8 % on smooth ground).
+Flat = at least 40 % of the tile is level (within 8 greys of 180) and smooth (range of 3 greys in 5 x 5 pixels).
+`hillshade_1m_fix.py --border` makes the alpha of the border tiles exactly 0 or 255; `--flat` swaps the flat tiles in. Both are one
+transaction and give a new `status.version`.
+
+## Cell columns (`terrain_cells.py`)
+
+bench_pct, ditch_pct, hollow_pct, micro_cm per H3 res-12 cell, in `data/terrain_cells.sqlite`, one blob per z 12 unit. Rules: head of the file.
+Signs, not proof. Null = less than half of the cell has terrain data. Hollows wider than about 130 m at a block edge may be missed.
+When they fail, the tiles of that unit are still stored (`unit.error`).
+
+## New /tiles/hillshade (`hillshade_low.py`)
+
+256 px PNG, z 7-13 from averaged heights, z 14-17 enlarged on request. Served when a complete `data/hillshade_low.sqlite` is there;
+moving the file away brings the old 25 m set back. Exaggeration per zoom: JSON `encoding.exaggeration`.
+
 ## Run
 
     python3 terrain_tiles.py --build height --workers 2
-    python3 terrain_tiles.py --build slope-1m traces-1m --workers 3     # together: one read of the DTM
+    python3 terrain_tiles.py --build slope-1m traces-1m --workers 2     # one read: also flat tiles and cells
     python3 terrain_tiles.py --check height                             # before going live: "ok": true
     python3 tests/test_terrain_tiles.py
 
+Under 8 GB of free disk a build stops and goes on at the next start.
 Resumable. A killed worker ends the run with an error (no lost units); run it under systemd with `Restart=on-failure`.
 Install like hillshade_1m: copy, `--check` with `TERRAIN_TILES_DIR`, then `mv` into `data/`.

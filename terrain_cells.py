@@ -84,16 +84,27 @@ def lattice(E: np.ndarray, N: np.ndarray, reach: float) -> tuple:
     o = h3.latlng_to_cell(lat, lon, RES); c = h3.grid_disk(o, int(reach / 15.5) + 2); ij = np.array([h3.cell_to_local_ij(o, x) for x in c]); ll = np.array([h3.cell_to_latlng(x) for x in c])
     X, Y = Transformer.from_crs(4326, 3035, always_xy=True).transform(ll[:, 1], ll[:, 0]); ids = np.array([h3.str_to_int(x) for x in c], np.uint64)
     P = lambda a, b: [np.ones_like(a), a, b, a * a, a * b, b * b, a ** 3, a * a * b, a * b * b, b ** 3]          # noqa: E731
-    k = np.linalg.lstsq(np.stack(P((X - e0) / 1e3, (Y - n0) / 1e3), 1), ij, rcond=None)[0]; m = ij.min(0); T = np.full(ij.max(0) - m + 1, -1, np.int32); T[tuple((ij - m).T)] = np.arange(len(c))
+    ij = ij - ij.min(0)                           # local i, j are large numbers: keep the fractions exact
+    k = np.linalg.lstsq(np.stack(P((X - e0) / 1e3, (Y - n0) / 1e3), 1), ij, rcond=None)[0]; T = np.full(ij.max(0) + 1, -1, np.int32); T[tuple(ij.T)] = np.arange(len(c))
+
+    def grid(e, n):
+        """find() for the grid of the columns e and the rows n: the cubic is one in e with coefficients per row."""
+        a, b = ((v - o_) / 1e3 for v, o_ in ((e, e0), (n, n0))); one = np.ones_like(b); K = lambda c: (c[0] * one + c[2] * b + c[5] * b * b + c[9] * b ** 3, c[1] * one + c[4] * b + c[8] * b * b, c[3] * one + c[6] * 0 + c[7] * b, c[6] * one)       # noqa: E731
+        A = np.stack([np.ones_like(a), a, a * a, a ** 3]).astype(np.float32); f = lambda c: np.stack(K(c), 1).astype(np.float32) @ A           # noqa: E731
+        return look(f(k[:, 0]), f(k[:, 1]))
+
+    def look(i, j):
+        q, r = i, -j; s = -q - r; Q, R, S = np.round(q), np.round(r), np.round(s); dq, dr, ds = abs(Q - q), abs(R - r), abs(S - s)           # cube rounding
+        u = (dq > dr) & (dq > ds); v = ~u & (dr > ds); Q = np.where(u, -R - S, Q); R = np.where(v, -Q - S, R)
+        i, j = Q.astype(np.int32), (-R).astype(np.int32); g = (i >= 0) & (j >= 0) & (i < T.shape[0]) & (j < T.shape[1])
+        return np.where(g, T[np.where(g, i, 0), np.where(g, j, 0)], -1)
 
     def find(e, n):
         a, b = (np.asarray(v, np.float64) for v in ((e - e0) / 1e3, (n - n0) / 1e3)); i = j = 0
         for t, ci, cj in zip(P(a, b), k[:, 0], k[:, 1]):
             i = i + ci * t; j = j + cj * t
-        q, r = i, -j; s = -q - r; Q, R, S = np.round(q), np.round(r), np.round(s); dq, dr, ds = abs(Q - q), abs(R - r), abs(S - s)           # cube rounding
-        u = (dq > dr) & (dq > ds); v = ~u & (dr > ds); Q = np.where(u, -R - S, Q); R = np.where(v, -Q - S, R)
-        i, j = Q.astype(int) - m[0], (-R).astype(int) - m[1]; g = (i >= 0) & (j >= 0) & (i < T.shape[0]) & (j < T.shape[1])
-        return np.where(g, T[np.where(g, i, 0), np.where(g, j, 0)], -1)
+        return look(i, j)
+    find.grid = grid
     return ids, X, Y, find, ll
 
 
@@ -103,7 +114,7 @@ def block(pre: dict, box, own) -> tuple:
     z, s, d, bad = pre['z'].astype(np.float32), pre['slope'], pre['d'], pre['bad']; R, C = (n - n % 2 for n in z.shape)
     two = lambda a: a[:R, :C].reshape(R // 2, 2, C // 2, 2).mean((1, 3), dtype=np.float32).ravel()          # noqa: E731
     E, N = np.meshgrid(box[0] + 0.5 + 2.0 * np.arange(C // 2), box[3] - 0.5 - 2.0 * np.arange(R // 2)); ids, X, Y, find, ll = lattice(E, N, math.hypot(R, C) / 2 - MARGIN + 40)
-    at = find(E.ravel(), N.ravel()); g = at >= 0; cnt = lambda a: np.bincount(at[g], a[g], ids.size)         # noqa: E731
+    at = find.grid(E[0], N[:, 0]).ravel(); g = at >= 0; cnt = lambda a: np.bincount(at[g], a[g], ids.size)         # noqa: E731
     ok = two(~bad); n = cnt(ok); full = np.bincount(at[g], minlength=ids.size); mine = own(ll[:, 1], ll[:, 0], X, Y) & (full > 0); null = (n * 2 < full)[mine]; out = {}
     for (name, t, no), a in zip(COLS, (benches(s), ditches(z), hollows(z), d * d)):
         v = cnt(two(a) * ok)[mine] / np.maximum(n[mine], 1e-6); v = np.sqrt(v) * 100 if name == 'micro_cm' else v * 100

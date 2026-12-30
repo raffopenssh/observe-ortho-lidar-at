@@ -226,18 +226,22 @@ def pyramid(name: str, v: np.ndarray, a: np.ndarray, ux: int, uy: int, zmax: int
 
 
 # flat tiles of hillshade-1m: AVIF q45 leaves 1-3 grey levels, too much once a map raises the contrast on level ground
-LEVEL, FLAT_SHARE = 8, 0.5      # greys around 180 (about 2.5 deg); share of the tile's opaque pixels
+LEVEL, SMOOTH, FLAT_SHARE = 8, 3, 0.4      # greys around 180 (about 2.5 deg); grey range in 5 x 5 pixels; share of the tile's opaque pixels
 
 
 def is_flat(g: np.ndarray, a: np.ndarray) -> bool:
-    n = int(a.sum())
-    return n > 0 and int((a & (abs(g - 180.0) <= LEVEL)).sum()) >= FLAT_SHARE * n
+    n = int(a.sum()); lv = a & (abs(g.astype(np.float32) - 180) <= LEVEL)
+    return n > 0 and int(lv.sum()) >= FLAT_SHARE * n and int((lv & _smooth(g, SMOOTH)).sum()) >= FLAT_SHARE * n
+
+
+def _smooth(g: np.ndarray, r: float) -> np.ndarray:
+    from scipy.ndimage import maximum_filter, minimum_filter
+    g = g.astype(np.float32); return maximum_filter(g, 5) - minimum_filter(g, 5) <= r
 
 
 def flat_error(g: np.ndarray, a: np.ndarray, d: np.ndarray) -> tuple:
     """(share of opaque pixels more than 1 grey off, the same on smooth level ground only)."""
-    from scipy.ndimage import maximum_filter, minimum_filter
-    e = (abs(d.astype(int) - g) > 1) & a; sm = a & (abs(g.astype(int) - 180) <= LEVEL) & (maximum_filter(g, 5).astype(int) - minimum_filter(g, 5) <= 3)
+    e = (abs(d.astype(int) - g) > 1) & a; sm = a & (abs(g.astype(int) - 180) <= LEVEL) & _smooth(g, SMOOTH)
     return e.sum() / max(int(a.sum()), 1), e[sm].mean() if sm.any() else 0.0
 
 
@@ -298,7 +302,10 @@ class _Flat:
 
     def block(self, j, i, deg, ok):
         """deg: slope at z 16.  Shades the block when any of its tiles can be flat."""
-        lv = ((deg < 4) & ok).reshape(BLOCK, T, BLOCK, T).mean((1, 3)); n = ok.reshape(BLOCK, T, BLOCK, T).mean((1, 3)); self.level[j // BLOCK, i // BLOCK] = lv.mean()
+        lv = deg < 4; lv &= ok
+        if lv.mean() * BLOCK * BLOCK >= 0.8 * FLAT_SHARE * 0.02:                       # range of 2 deg: more than SMOOTH greys of any light
+            lv &= _smooth(deg, 2)
+        lv = lv.reshape(BLOCK, T, BLOCK, T).mean((1, 3)); n = ok.reshape(BLOCK, T, BLOCK, T).mean((1, 3)); self.level[j // BLOCK, i // BLOCK] = lv.mean()
         if ((n > 0) & (lv >= 0.8 * FLAT_SHARE * n)).any():
             self.shade(j, i)
 

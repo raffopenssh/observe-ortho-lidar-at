@@ -35,6 +35,7 @@ def test_lattice_and_store():
     e, n = 4650500.0, 2749500.0; r = np.random.default_rng(0); E, N = e + r.uniform(-900, 900, 20000), n + r.uniform(-900, 900, 20000); ids, _, _, find, _ = C.lattice(np.array([e]), np.array([n]), 1300)
     lon, lat = Transformer.from_crs(3035, 4326, always_xy=True).transform(E, N); t = np.array([h3.str_to_int(h3.latlng_to_cell(a, o, 12)) for a, o in zip(lat, lon)], np.uint64); k = find(E, N)
     ok = (ids[k] == t).mean(); print('  same cell as h3:', ok); assert (k >= 0).all() and ok > 0.999
+    q, w = np.arange(e - 1000, e + 1000, 7.0), np.arange(n + 1000, n - 1000, -7.0); eq = (find.grid(q, w) == find(*np.meshgrid(q, w))).mean(); print('  grid = points:', eq); assert eq > 0.9999
     par, p = C.pos(ids[:200]); assert all(h3.str_to_int(h3.cell_to_parent(h3.int_to_str(int(i)), 7)) == int(a) and h3.cell_to_child_pos(h3.int_to_str(int(i)), 7) == b for i, a, b in zip(ids, par, p))
     cols = {n_: r.integers(0, 101, ids.size).astype(t_) for n_, t_, _ in C.COLS}; u, a, q, back = C.unpack(C.pack(ids, cols)); o = np.argsort(ids); par, p = C.pos(ids[o])
     assert (u[a] == par).all() and (q == p).all() and all((back[n_] == cols[n_][o]).all() for n_ in cols)
