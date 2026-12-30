@@ -122,3 +122,20 @@ on 384 of 2.36 M measured trees (0.02 %, 80 % of them in KGs 22022, 18113, 22031
 takes the frame of the nearest sure apex there and `_settle` picks the crown top within 4 px: `how` 1 = height
 reproduced, 3 = placed. Nothing over valid terrain stays unrated. Codes 0 / 2 are from the first matcher;
 `tree_slope_build.py` measures KGs with any 0 or at least three 2 again after the national run. Test: `test_tile_overlap_every_tree_is_placed`.
+
+## Result of the national run (30 Dec 2026)
+
+7,850 of 7,850 KGs, 43,518,920 trees measured on the 1 m terrain model (every tree >= 3 m in cells with slope_p90 >= 46 deg),
+none open. 7,520,477 trees are rated high. That total counts the trees per KG file (557.3 M, border trees twice), the public
+national figure counts them once (8,729,513 of 548.7 M before the run), so the two must not be subtracted.
+
+Same trees on both sides, 150 random KGs, 10,374,529 trees (95 % intervals from resampling the KGs):
+
+| | |
+|---|---|
+| high before -> after | 106,953 -> 90,511 (-15 %, interval -11 to -22 %) |
+| high before, no longer high | 35,850 (34 % of those before, 26-43 %) |
+| newly high | 19,408 (21 % of those after, 16-29 %) |
+| any change of class | 1.3 % of all trees |
+
+No tree was checked on the ground: the run makes the class consistent with the 1 m terrain at the tree, it does not prove a height.
