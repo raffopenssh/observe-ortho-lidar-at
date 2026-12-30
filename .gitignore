@@ -78,4 +78,7 @@ data/body_cache/
 data/.public_recycle
 data/height_mosaic_enabled
 data/hillshade_1m.sqlite*
+data/height.sqlite*
+data/slope_1m.sqlite*
+data/traces_1m.sqlite*
 data/tree_slope_peer.sqlite*

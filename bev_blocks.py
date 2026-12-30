@@ -9,6 +9,10 @@ GDAL keeps a 611 524 entry block index per open DSM sheet and thread (that memor
 ~32 connections per machine is where BEV's throughput levels off (30 Dec 2026).
 
     R = Blocks(threads=12, cache_mb=200); R.plan([('DTM', box), ...]); a = R.read('DTM', box)
+
+Layer 'DTM/2' = second overview of the sheets, 1/4 of the pixels per side, 1/16 of the bytes.  An overview pixel is the mean
+of its 4 x 4 m to 0.06 m rms in steep ground (0.02 m for 'DTM/1'), counted from the sheet's corner.  The geotransform GDAL derives
+(3.99976 m, 50001 -> 12501) is wrong, by up to 3 m of position at the far edge (measured 30 Dec 2026).  Use ``points``, not ``read``.
 """
 from __future__ import annotations
 
@@ -67,23 +71,32 @@ class Blocks:
             k = self.sheets.setdefault((layer, t), {'lock': threading.Lock()})
         with k['lock']:
             if 'off' not in k:
-                url = self.ti.get_tile_url(layer, t[0], t[1], self.ti.DEFAULT_DATASET).replace('/vsicurl/', ''); p = INDEX / (url.rsplit('/', 2)[1] + '_' + url.rsplit('/', 1)[1] + '.npy')
+                layer, _, lv = layer.partition('/'); lv = int(lv or 0)
+                url = self.ti.get_tile_url(layer, t[0], t[1], self.ti.DEFAULT_DATASET).replace('/vsicurl/', ''); p = INDEX / (url.rsplit('/', 2)[1] + '_' + url.rsplit('/', 1)[1] + (f'_ov{lv}' if lv else '') + '.npy')
                 if not p.exists():                              # row 0: head, then per block offset, size
-                    z = self._index(url); p.parent.mkdir(parents=True, exist_ok=True); q = p.with_suffix(f'.{os.getpid()}.npy')
+                    z = self._index(url, lv); p.parent.mkdir(parents=True, exist_ok=True); q = p.with_suffix(f'.{os.getpid()}.npy')
                     np.save(q, np.concatenate([np.array([[z[a] for a in _HEAD], [0] * len(_HEAD)], np.float64).T.astype(np.int64), np.stack([z['off'], z['cnt']], 1)])); os.replace(q, p)
                 m = np.load(p, mmap_mode='r'); n = len(_HEAD)   # mapped: all processes share one copy
                 k.update(url=url, **dict(zip(_HEAD, m[:n, 0].tolist())), off=m[n:, 0], cnt=m[n:, 1]); k['X'] /= 2; k['Y'] /= 2
+                k['sx'], k['sy'] = (1 << lv,) * 2
         return k
 
-    def _index(self, url: str) -> dict:
+    def _index(self, url: str, level: int = 0) -> dict:
         h = self._range(url, 0, 16)
         if h[:4] != b'II\x2b\0':
             raise ValueError(f'{url}: not a little-endian BigTIFF')
-        b = self._range(url, struct.unpack('<Q', h[8:])[0], 4096); T = {}
-        for q in range(struct.unpack('<Q', b[:8])[0]):
-            tag, ty, c = struct.unpack('<HHQ', b[8 + 20 * q:20 + 20 * q]); v = b[20 + 20 * q:28 + 20 * q]; n = c * np.dtype(_TY[ty]).itemsize if ty in _TY else 0
-            if n:
-                T[tag] = np.frombuffer(v[:n] if n <= 8 else self._range(url, struct.unpack('<Q', v)[0], n), _TY[ty])
+        o = struct.unpack('<Q', h[8:])[0]; geo = None
+        for lv in range(level + 1):
+            b = self._range(url, o, 4096); T = {}; m = struct.unpack('<Q', b[:8])[0]; o = struct.unpack('<Q', b[8 + 20 * m:16 + 20 * m])[0]
+            for q in range(m):
+                tag, ty, c = struct.unpack('<HHQ', b[8 + 20 * q:20 + 20 * q]); v = b[20 + 20 * q:28 + 20 * q]; n = c * np.dtype(_TY[ty]).itemsize if ty in _TY else 0
+                if n and (tag not in (324, 325) or lv == level):
+                    T[tag] = np.frombuffer(v[:n] if n <= 8 else self._range(url, struct.unpack('<Q', v)[0], n), _TY[ty])
+            if lv == 0:
+                geo = {q: T[q] for q in (33550, 33922, 42113)}
+            elif not o and lv < level or int(T[254][0]) != 1:
+                raise ValueError(f'{url}: no overview {level}')
+        T.update(geo)
         g = lambda t, d=None: int(T[t][0]) if t in T else d          # noqa: E731
         if (g(258), g(259), g(277, 1), g(339), g(317, 1)) != (32, 5, 1, 3, 1) or 34264 in T or tuple(T[33550][:2]) != (1.0, 1.0) or T[33922][:2].any():
             raise ValueError(f'{url}: unexpected layout')
@@ -127,8 +140,9 @@ class Blocks:
     def _parts(self, layer: str, box) -> list:
         x0, y0, x1, y1 = box; out = []
         for t in self.ti.find_tiles_for_bbox(*box):
-            s = self._sheet(layer, t); co, ro = int(np.floor(x0 - s['X'])), int(np.floor(s['Y'] - y1))       # same pixels as raster_io
-            c0, r0 = max(co, 0), max(ro, 0); c1, r1 = min(co + x1 - x0, s['W']), min(ro + y1 - y0, s['H'])
+            s = self._sheet(layer, t); f, h = s['sx'], s['sy']; co, ro = int(np.floor((x0 - s['X']) / f)), int(np.floor((s['Y'] - y1) / h))       # same pixels as raster_io
+            e, g = (co + x1 - x0, ro + y1 - y0) if f == 1 else (int(np.ceil((x1 - s['X']) / f)), int(np.ceil((s['Y'] - y0) / h)))
+            c0, r0 = max(co, 0), max(ro, 0); c1, r1 = min(e, s['W']), min(g, s['H'])
             if c1 > c0 and r1 > r0:
                 out.append((t, s, co, ro, c0, r0, c1, r1))
         return out
@@ -194,10 +208,11 @@ class Blocks:
             except (OSError, ValueError):       # the reader meets the same error
                 pass
 
-    def read(self, layer: str, box) -> np.ndarray:
-        x0, y0, x1, y1 = box; parts = self._parts(layer, box); t0 = time.time(); got = []
+    def _fetch(self, layer: str, box) -> list:
+        """[(part, block row, run, future)] for a window, ordered and marked as read."""
         if not self.ti.find_tiles_for_bbox(*box):
             raise ValueError(f'no sheet covers {box}')
+        parts = self._parts(layer, box); got = []
         with self.lock:
             self.want([(layer, box)])
             for p in parts:
@@ -209,9 +224,42 @@ class Blocks:
                             seen.add((r, id(u))); got.append((p, r, u, u.f)); self.runs.move_to_end(id(u))
                             if not u.seen:
                                 u.seen = True; self.unread -= u.size
-        self._feed(); out = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
-        for (_, s, co, ro, c0, r0, c1, r1), r, u, f in got:
-            b = f.result(); y = r * s['bh']; x = u.c0 * s['bw']; a0, a1 = max(y, r0), min(y + b.shape[0], r1); e0, e1 = max(x, c0), min(x + b.shape[1], c1)
-            v = out[a0 - ro:a1 - ro, e0 - co:e1 - co]; w = b[a0 - y:a1 - y, e0 - x:e1 - x]; v[...] = np.where(np.isnan(w), v, w)
+        self._feed()
+        return got
+
+    @staticmethod
+    def _paste(out, g, co: int, ro: int) -> None:
+        (_, s, _, _, c0, r0, c1, r1), r, u, f = g
+        b = f.result(); y = r * s['bh']; x = u.c0 * s['bw']; a0, a1 = max(y, r0), min(y + b.shape[0], r1); e0, e1 = max(x, c0), min(x + b.shape[1], c1)
+        v = out[a0 - ro:a1 - ro, e0 - co:e1 - co]; w = b[a0 - y:a1 - y, e0 - x:e1 - x]; v[...] = np.where(np.isnan(w), v, w)
+
+    def read(self, layer: str, box) -> np.ndarray:
+        x0, y0, x1, y1 = box; t0 = time.time(); got = self._fetch(layer, box); out = np.full((y1 - y0, x1 - x0), np.nan, np.float32)
+        for g in got:
+            self._paste(out, g, g[0][2], g[0][3])
+        self.wait += time.time() - t0
+        return out
+
+    def points(self, layer: str, box, E, N, linear: bool = False) -> np.ndarray:
+        """Value at each point, from an overview too: the pixel it lies in, or bilinear between pixel centres (then *box* needs a
+        margin of two pixels).  At the edge of a sheet the bilinear plane runs on for half a pixel."""
+        t0 = time.time(); got = self._fetch(layer, box); out = np.full(E.shape, np.nan, np.float32); part = {}
+        for g in got:
+            part.setdefault(g[0][0], []).append(g)
+        for gs in part.values():
+            _, s, _, _, c0, r0, c1, r1 = gs[0][0]; a = np.full((r1 - r0, c1 - c0), np.nan, np.float32)
+            for g in gs:
+                self._paste(a, g, c0, r0)
+            if linear:
+                x = (E - s['X']) / s['sx'] - 0.5 - c0; y = (s['Y'] - N) / s['sy'] - 0.5 - r0; w = c1 - c0; h = r1 - r0
+                q = (x >= -0.51) & (y >= -0.51) & (x <= w - 0.49) & (y <= h - 0.49); c = np.clip(np.floor(x).astype(np.int32), 0, w - 2); r = np.clip(np.floor(y).astype(np.int32), 0, h - 2)
+                x = (x - c).astype(np.float32); y = (y - r).astype(np.float32); a = a.ravel(); k = r * w + c
+                v = (a[k] * (1 - x) + a[k + 1] * x) * (1 - y) + (a[k + w] * (1 - x) + a[k + w + 1] * x) * y; out = np.where(q & np.isnan(out), v, out)
+                continue
+            c = np.floor((E - s['X']) / s['sx']).astype(np.int32) - c0; r = np.floor((s['Y'] - N) / s['sy']).astype(np.int32) - r0
+            if len(part) == 1 and c.min() >= 0 and r.min() >= 0 and c.max() < c1 - c0 and r.max() < r1 - r0:
+                out = a.ravel()[r * (c1 - c0) + c]
+            else:
+                q = (c >= 0) & (r >= 0) & (c < c1 - c0) & (r < r1 - r0) & np.isnan(out); out[q] = a[r[q], c[q]]
         self.wait += time.time() - t0
         return out

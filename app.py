@@ -86,6 +86,8 @@ import hillshade_tiles as _hs_tiles  # /tiles/hillshade|slope/z/x/y.png from gri
 app.register_blueprint(_hs_tiles.bp)
 import hillshade_1m as _h1m  # /tiles/hillshade-1m/z/x/y.avif, prebuilt (docs/hillshade-1m.md)
 app.register_blueprint(_h1m.bp)
+import terrain_tiles as _ttiles  # /tiles/height, /tiles/slope-1m, /tiles/traces-1m, prebuilt (docs/terrain-tiles.md)
+app.register_blueprint(_ttiles.bp)
 
 # Per-endpoint byte accounting (inbound Flask + outbound requests) —
 # feeds /api/v1/net_stats. Installed first so every hook/call is metered.

@@ -1,0 +1,460 @@
+"""terrain_tiles — three prebuilt national tilesets from the BEV ALS DTM, same contract as ``hillshade_1m`` (docs/terrain-tiles.md).
+
+    height     z 7-13   terrain-RGB, lossless: metres = -10000 + (R * 65536 + G * 256 + B) * 0.1, area means of the DTM
+    slope-1m   z 12-16  slope classes, lossless: Horn 3 x 3 at 1 m; lower zooms average the degrees, then classify
+    traces-1m  z 12-16  local relief: grey = 150 + GAIN * d / (s + FLOOR), d = DTM - mean (9 m radius), s = RMS of d (36 m radius)
+
+One SQLite file per set (tables as in hillshade_1m), 512 px tiles.  slope-1m and traces-1m are built in ONE pass: the 1 m DTM
+(~9 GB per 50 km sheet) is read once.  height reads the 4 m overviews: 1/15 of the bytes.  All filters run on the metric 1 m grid
+(EPSG:3035) with a margin of 48 m, so a pixel does not depend on the tile or unit it is computed in: no seams.
+Outline and alpha rule are those of hillshade_1m.  The primary serves finished bytes; it only converts formats (WebP / PNG).
+
+    python3 terrain_tiles.py --build slope-1m traces-1m --workers 3     # resumable; also --build height
+    python3 terrain_tiles.py --status | --check height
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import hashlib
+import io
+import json
+import logging
+import math
+import os
+import sqlite3
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import numpy as np
+from flask import Blueprint, Response, jsonify, request
+
+from hillshade_1m import BLOCK, BOUNDS, T, ZU, _SCHEMA, fold, tid, units, webp as _avif_webp
+
+log = logging.getLogger('terrain_tiles')
+bp = Blueprint('terrain_tiles', __name__)
+
+LIMITS = (5, 10, 20, 30, 40)                                    # deg, lower bound included
+COLOURS = ('#dee2d6', '#acca96', '#eede84', '#eea64e', '#d0583c', '#80305c')
+R_MEAN, R_VAR = 9, 36           # m, radii of the mean and of the RMS
+GAIN, FLOOR = 40, 0.10          # grey per s; m (0.05 shows plough lines in the plains, 0.20 loses fine tracks)
+MARGIN = R_MEAN + R_VAR + 3     # m
+Q_TRACES, SPEED = 45, 9         # AVIF; speed 9: 14 ms per tile at 10.6 KB, speed 6: 77 ms at 8.8 KB (40 tiles, 30 Dec 2026)
+SEA = 100_000                   # terrain-RGB of 0 m, under transparent pixels
+SRC_HEIGHT = 'DTM/2'            # 4 m overviews
+
+SETS = {
+    'height': {'algo': 'ht-1', 'z': (7, 13), 'ext': 'webp', 'tiles': 'png', 'qgis': 'png', 'title': 'terrain height',
+               'extra': {'encoding': 'mapbox', 'heights': {'formula': 'metres = -10000 + (R * 65536 + G * 256 + B) * 0.1', 'values': 'area means of the DTM; never resampled as colours',
+                                                           'transparent': 'no height (colour under it means 0 m): test alpha first'}}},
+    'slope-1m': {'algo': 'sl-1', 'z': (12, 16), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'slope 1 m',
+                 'extra': {'native_resolution_m': 1, 'classes': [{'from': a, 'to': b, 'colour': c} for a, b, c in zip((0, *LIMITS), (*LIMITS, None), COLOURS)],
+                           'method': 'Horn 3x3 on the 1 m DTM, degrees; lower zooms: mean of the degrees, then classified'}},
+    'traces-1m': {'algo': 'tr-1', 'z': (12, 16), 'ext': 'avif', 'tiles': 'avif', 'qgis': 'webp', 'title': 'terrain traces 1 m',
+                  'extra': {'native_resolution_m': 1, 'encoding': {'flat': 150, 'formula': f'150 + {GAIN} * d / (s + {FLOOR} m), 0..254', 'd': f'DTM minus its mean in a {R_MEAN} m radius',
+                                                                   's': f'RMS of d in a {R_VAR} m radius'}}},
+}
+SETS['traces-1m']['algo'] += f'.{GAIN}.{FLOOR}.{Q_TRACES}'
+
+
+# === SECTION: pixels (pure) ===
+
+@functools.lru_cache(4)
+def _disc(radius: int, shape: tuple) -> np.ndarray:
+    """Spectrum of a disc, centred on pixel (0, 0)."""
+    from scipy.fft import rfft2
+    y, x = np.mgrid[-radius:radius + 1, -radius:radius + 1]; k = np.zeros(shape); q = y * y + x * x <= radius * radius
+    k[y[q], x[q]] = 1.0 / q.sum()
+    return rfft2(k)
+
+
+def _mean(a: np.ndarray, radius: int) -> np.ndarray:
+    """Mean in a disc.  Wraps around: the outer *radius* pixels are wrong."""
+    from scipy.fft import irfft2, rfft2
+    return irfft2(rfft2(a) * _disc(radius, a.shape), s=a.shape)
+
+
+def fill(z: np.ndarray) -> np.ndarray:
+    """Nearest height under the gaps."""
+    bad = np.isnan(z)
+    if not bad.any():
+        return z
+    from scipy.ndimage import distance_transform_edt
+    return z[tuple(distance_transform_edt(bad, return_distances=False, return_indices=True))]
+
+
+def horn(z: np.ndarray, m: float = 1.0) -> np.ndarray:
+    """Slope in degrees, Horn 3 x 3, without the outer ring."""
+    a, b, c, d, f, g, h, i = z[:-2, :-2], z[:-2, 1:-1], z[:-2, 2:], z[1:-1, :-2], z[1:-1, 2:], z[2:, :-2], z[2:, 1:-1], z[2:, 2:]
+    x = (c - a) + 2 * (f - d) + (i - g); y = (g - a) + 2 * (h - b) + (i - c)
+    return np.degrees(np.arctan(np.sqrt(x * x + y * y) / (8 * m)))
+
+
+def relief(z: np.ndarray, ok: np.ndarray | None = None) -> tuple:
+    """(d, s) in metres at 1 m; ``ok``: pixels with data, the others do not count.  Outer R_MEAN + R_VAR pixels are wrong."""
+    z = z.astype(np.float64) - float(z.mean())
+    if ok is None or ok.all():
+        d = z - _mean(z, R_MEAN); v = _mean(d * d, R_VAR)
+    else:
+        w = ok.astype(np.float64); f = lambda a, r: _mean(a * w, r) / np.maximum(_mean(w, r), 1e-6)     # noqa: E731
+        d = z - f(z, R_MEAN); v = f(d * d, R_VAR)
+    return d, np.sqrt(np.maximum(v, 0))
+
+
+def grey(d: np.ndarray, s: np.ndarray, gain: float = GAIN, floor: float = FLOOR) -> np.ndarray:
+    return np.clip(150 + gain * d / (s + floor), 0, 254)
+
+
+def classify(deg: np.ndarray) -> np.ndarray:
+    return np.digitize(deg, LIMITS).astype(np.uint8)            # 5.0 is in the class 5-10
+
+
+def rgb_height(h: np.ndarray, a: np.ndarray) -> np.ndarray:
+    u = np.where(a, np.round((np.where(a, h, 0).astype(np.float64) + 10000) * 10), SEA).astype(np.uint32)
+    return np.stack([u >> 16, u >> 8 & 255, u & 255], -1).astype(np.uint8)
+
+
+def height_of(im) -> tuple:
+    v = np.asarray(im.convert('RGBA')).astype(np.float64)
+    return -10000 + (v[..., 0] * 65536 + v[..., 1] * 256 + v[..., 2]) * 0.1, v[..., 3] > 0
+
+
+# === SECTION: tiles ===
+
+def _rgba(rgb: np.ndarray, a: np.ndarray):
+    from PIL import Image
+    return Image.fromarray(rgb if a.all() else np.dstack([rgb, a.astype(np.uint8) * 255]))
+
+
+def encode(name: str, v: np.ndarray, a: np.ndarray) -> bytes | None:
+    """The stored tile; None = nothing in it.  Alpha is 0 or 255 in every set."""
+    from PIL import Image
+    if not a.any():
+        return None
+    b = io.BytesIO()
+    if name == 'traces-1m':
+        g = Image.fromarray(np.round(v).astype(np.uint8))
+        if a.all():
+            g.save(b, 'avif', quality=Q_TRACES, speed=SPEED, max_threads=1)
+        else:
+            Image.merge('LA', (g, Image.fromarray(a.astype(np.uint8) * 255))).save(b, 'avif', quality=Q_TRACES, speed=SPEED, max_threads=1, advanced=ALPHA)
+    elif name == 'slope-1m':
+        pal = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COLOURS] + [[0, 0, 0]], np.uint8)
+        _rgba(pal[np.where(a, classify(v), 6)], a).save(b, 'webp', lossless=True, quality=20, method=4)          # 13 ms, 13.2 KB; method 6: 1.7 s, 12.3 KB
+    else:
+        _rgba(rgb_height(v, a), a).save(b, 'webp', lossless=True, quality=60, method=4, exact=True)
+    return b.getvalue()
+
+
+ALPHA = {'a:end-usage': 'q', 'a:cq-level': '0', 'a:lossless': '1'}
+
+
+@functools.lru_cache(128)
+def _png(b: bytes) -> bytes:
+    from PIL import Image
+    o = io.BytesIO(); Image.open(io.BytesIO(b)).save(o, 'PNG', compress_level=6)
+    return o.getvalue()
+
+
+def convert(name: str, b: bytes, ext: str) -> bytes:
+    have = SETS[name]['ext']
+    return b if ext == have else _png(b) if ext == 'png' else _avif_webp(b)
+
+
+# === SECTION: build ===
+
+def grid(z: int, x: int, y: int, n: int) -> tuple:
+    """EPSG:3035 E, N of the pixel centres of n x n tiles from (x, y).  Exact every 32 px, bilinear between: < 1 mm off."""
+    from hillshade_tiles import _to3035
+    k = 2.0 ** z; m = n * T; c = np.arange(0, m + 1, 32) - 0.0; p = c / T                    # pixel edges; centres lie between
+    E, N = _to3035().transform(*np.meshgrid((x + p) / k * 360 - 180, np.degrees(np.arctan(np.sinh(math.pi * (1 - 2 * (y + p) / k))))))
+    q = (np.arange(m) + 0.5) / 32; i = q.astype(int); W = np.zeros((m, c.size)); W[np.arange(m), i] = 1 - (q - i); W[np.arange(m), i + 1] = q - i
+    return tuple(W @ (a - a[0, 0]) @ W.T + a[0, 0] for a in (E, N))
+
+
+_R = None
+
+
+def _blocks():
+    global _R
+    if _R is None:
+        import bev_blocks
+        _R = bev_blocks.Blocks(threads=int(os.environ.get('TERRAIN_LOADS') or 8), cache_mb=int(os.environ.get('TERRAIN_CACHE_MB') or 320))
+    return _R
+
+
+def _boxes(ux: int, uy: int, read_plan=None) -> list:
+    """[(j, i, E, N, inside, box)] of the base blocks of a unit that touch Austria."""
+    import austria_mask
+    k = 1 << (16 - ZU); out = []
+    for j in range(0, k, BLOCK):
+        for i in range(0, k, BLOCK):
+            E, N = grid(16, ux * k + i, uy * k + j, BLOCK); ins = austria_mask.inside(E, N)
+            if ins is None:
+                raise RuntimeError('no national outline (austria_mask.py --fetch)')
+            if ins.any():
+                M = MARGIN + 1; out.append((j, i, ins, (int(E.min()) - M, int(N.min()) - M, int(E.max()) + M + 1, int(N.max()) + M + 1)))
+    return out
+
+
+def base_block(z: np.ndarray, box, E, N) -> tuple:
+    """(slope deg, grey, ok) at the points from the 1 m heights of *box*; pixel (0, 0) is centred on (box[0], box[3])."""
+    from scipy.fft import next_fast_len
+    from scipy.ndimage import map_coordinates
+    bad = np.isnan(z); gaps = bool(bad.any()); z = fill(z) if gaps else z; rc = np.stack([box[3] - N, E - box[0]]); f = lambda a, r=rc: map_coordinates(a, r, order=1, output=np.float32)     # noqa: E731
+    p = [next_fast_len(n, True) - n for n in z.shape]; w = lambda a, m: np.pad(a, ((0, p[0]), (0, p[1])), m)       # noqa: E731
+    d, s = relief(w(z, 'edge'), w(~bad, 'edge') if gaps else None)
+    ok = f(bad.astype(np.float32)) <= 0.01 if gaps else np.ones(E.shape, bool)              # as in hillshade_1m.sample
+    return f(horn(z), rc - 1), f(grey(d, s)[:z.shape[0], :z.shape[1]]), ok
+
+
+def pyramid(name: str, v: np.ndarray, a: np.ndarray, ux: int, uy: int, zmax: int) -> list:
+    out = []
+    for z in range(zmax, ZU - 1, -1):
+        k = 1 << (z - ZU)
+        for j in range(k):
+            for i in range(k):
+                s = np.s_[j * T:(j + 1) * T, i * T:(i + 1) * T]; b = encode(name, v[s], a[s])
+                if b:
+                    out.append((tid(z, ux * k + i, uy * k + j), b))
+        if z > ZU:
+            v, a = fold(v, a)
+    return out
+
+
+def unit_1m(ux: int, uy: int, read=None) -> dict:
+    """slope-1m and traces-1m of one z 12 unit from one read of the DTM."""
+    n = (1 << (16 - ZU)) * T; S = np.zeros((n, n), np.float32); G = np.full((n, n), 150, np.float32); A = np.zeros((n, n), bool); bl = _boxes(ux, uy)
+    if read is None:
+        R = _blocks(); have = [b for b in bl if R.ti.find_tiles_for_bbox(*b[3])]; R.plan([('DTM', b[3]) for b in have]); bl = have; read = lambda b: R.read('DTM', b)     # noqa: E731
+    k = 1 << (16 - ZU)
+    for j, i, ins, box in bl:
+        z = read(box)
+        if np.isnan(z).all():
+            continue
+        E, N = grid(16, ux * k + i, uy * k + j, BLOCK); a, b, ok = base_block(z, box, E, N); s = np.s_[j * T:(j + BLOCK) * T, i * T:(i + BLOCK) * T]
+        ok &= ins; S[s] = np.where(ok, a, 0); G[s] = np.where(ok, b, 150); A[s] = ok
+    return {'slope-1m': pyramid('slope-1m', S, A, ux, uy, 16), 'traces-1m': pyramid('traces-1m', G, A, ux, uy, 16)}
+
+
+def unit_height(ux: int, uy: int, layer: str = SRC_HEIGHT, sub: int = 4) -> dict:
+    """height z 13 and 12 of one unit: mean of sub x sub points per z 13 pixel, bilinear in the 4 m means."""
+    import austria_mask
+    n = 2 * T * sub; z = 13 + int(math.log2(sub)); st = 4; R = _blocks(); H = np.zeros((2 * T, 2 * T)); A = np.zeros((2 * T, 2 * T), bool); q = 2 * T // st; w = n // T // st; jobs = []
+    for j in range(st):
+        for i in range(st):
+            E, N = grid(z, (ux << (z - ZU)) + i * w, (uy << (z - ZU)) + j * w, w); C = lambda a: a.reshape(q, sub, q, sub).mean((1, 3))      # noqa: E731
+            ins = austria_mask.inside(C(E), C(N))
+            if ins is None:
+                raise RuntimeError('no national outline (austria_mask.py --fetch)')
+            box = (int(E.min()) - 9, int(N.min()) - 9, int(E.max()) + 10, int(N.max()) + 10)
+            if ins.any() and R.ti.find_tiles_for_bbox(*box):
+                jobs.append((j, i, ins, box, E, N))
+    R.plan([(layer, b[3]) for b in jobs])
+    for j, i, ins, box, E, N in jobs:
+        v = R.points(layer, box, E, N, linear=True).reshape(q, sub, q, sub); g = np.isfinite(v); c = g.sum((1, 3)); s = np.s_[j * q:(j + 1) * q, i * q:(i + 1) * q]
+        A[s] = ins & (c * 2 >= sub * sub); H[s] = np.where(g, v, 0).sum((1, 3), dtype=np.float64) / np.maximum(c, 1)
+    return {'height': pyramid('height', np.where(A, H, 0), A, ux, uy, 13)}
+
+
+def _job(names, group) -> list:
+    out = []
+    for u in group:
+        t = time.time()
+        try:
+            r = unit_height(*u) if names == ('height',) else unit_1m(*u); e = None
+        except Exception as x:  # noqa: BLE001 — unit stays open
+            r, e = None, f'{type(x).__name__}: {x}'
+            if _R is not None:
+                _R.close()
+        out.append((u, r, e, round(time.time() - t, 1), time.process_time(), _R.bytes if _R else 0))
+    return out
+
+
+def morton(u) -> int:
+    """Units in this order share most of their edges with units just done: their blocks are still in the cache."""
+    return sum((u[0] >> b & 1) << 2 * b | (u[1] >> b & 1) << 2 * b + 1 for b in range(ZU))
+
+
+def low_zooms(name: str = 'height') -> int:
+    """z 11 .. 7 of ``height`` from the stored z 12 heights (0.1 m); weights = number of pixels with data."""
+    from PIL import Image
+    c = _open_rw(name); z0 = SETS[name]['z'][0]; n = 0; mask = (1 << 20) - 1
+    ids = [r[0] for r in c.execute('SELECT id FROM tile WHERE id >= ? AND id < ?', (tid(ZU, 0, 0), tid(ZU + 1, 0, 0)))]
+    for z in range(ZU - 1, z0 - 1, -1):
+        up = {}
+        for i in ids:
+            up.setdefault((i >> 20 & mask) >> 1 << 20 | (i & mask) >> 1, []).append(i)
+        ids = []
+        with c:
+            for p, ch in up.items():
+                H = np.zeros((2 * T, 2 * T)); A = np.zeros((2 * T, 2 * T), bool)
+                for i in ch:
+                    x, y = (i >> 20 & mask) & 1, (i & mask) & 1; s = np.s_[y * T:(y + 1) * T, x * T:(x + 1) * T]
+                    H[s], A[s] = height_of(Image.open(io.BytesIO(c.execute('SELECT data FROM tile WHERE id=?', (i,)).fetchone()[0])))
+                q = lambda v: v[::2, ::2] + v[1::2, ::2] + v[::2, 1::2] + v[1::2, 1::2]        # noqa: E731
+                w = q(A.astype(float)); b = encode(name, q(np.where(A, H, 0)) / np.maximum(w, 1), w >= 2); i = z << 40 | p
+                c.execute('DELETE FROM tile WHERE id=?', (i,))
+                if b:
+                    c.execute('INSERT INTO tile VALUES (?,?)', (i, b)); ids.append(i); n += 1
+    with c:
+        c.execute('INSERT OR REPLACE INTO meta VALUES ("low", ?)', (str(n),))
+    c.close()
+    return n
+
+
+def build(names, workers: int = 2, only=None) -> dict:
+    """One pass for all *names* (height alone, or slope-1m + traces-1m).  A killed worker breaks the pool: exit, restart, go on."""
+    import shutil
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+    import multiprocessing as mp
+    import tile_index
+    names = tuple(sorted(names))
+    if names not in (('height',), ('slope-1m', 'traces-1m')):
+        raise SystemExit('build height alone, or slope-1m and traces-1m together (one read of the DTM)')
+    db = {n: _open_rw(n) for n in names}; al = units(); want = [u for u in al if only is None or u in only]; bad = n = 0; t0 = time.time(); size = dict.fromkeys(names, 0); net = {}
+    for c in db.values():
+        with c:
+            c.execute('INSERT OR REPLACE INTO meta VALUES ("dataset", ?)', (str(tile_index.DEFAULT_DATASET),)); c.execute('INSERT OR REPLACE INTO meta VALUES ("units", ?)', (str(len(al)),))
+    have = set.intersection(*({r[0] for r in c.execute('SELECT id FROM unit')} for c in db.values()))
+    todo = sorted((u for u in want if tid(ZU, *u) not in have), key=morton); groups = {}
+    for u in todo:
+        groups.setdefault(morton(u) >> 4, []).append(u)         # 4 x 4 units
+    groups = list(groups.values()); print(f'{"+".join(names)}: {len(want)} units, {len(todo)} to do', flush=True)
+    with ProcessPoolExecutor(workers, mp_context=mp.get_context('spawn')) as ex:
+        run = set()
+        while groups or run:
+            while groups and len(run) < workers:                # single units come back at once within a group of four
+                g = groups.pop(0); run.add(ex.submit(_job, names, g[:4])); groups[:0] = [g[4:]] if g[4:] else []
+            done, run = wait(run, return_when=FIRST_COMPLETED)
+            for u, r, err, sec, cpu, by in (x for f in done for x in f.result()):
+                if err:
+                    bad += 1; print(f'unit {u}: {err}', flush=True)
+                    continue
+                n += 1
+                for k, c in db.items():
+                    b = sum(len(d) for _, d in r[k]); size[k] += b
+                    with c:
+                        c.executemany('INSERT OR REPLACE INTO tile VALUES (?,?)', r[k]); c.execute('INSERT OR REPLACE INTO unit VALUES (?,?,?,?,?)', (tid(ZU, *u), int(time.time()), len(r[k]), b, sec))
+                el = time.time() - t0
+                print(f'{time.strftime("%F %T")} {n}/{len(todo)} unit {u} in {sec} s; total {" ".join(f"{k} {v / 1e6:.0f} MB" for k, v in size.items())}, {el / 3600:.1f} h, about {el / n * (len(todo) - n) / 3600:.1f} h left', flush=True)
+            if bad >= 12 or shutil.disk_usage(db_path(names[0]).parent).free < 1.5e9:
+                print('too many errors or less than 1.5 GB of disk free, stopping', flush=True); bad += 1; groups = []
+    for c in db.values():
+        c.close()
+    if names == ('height',) and not bad:
+        print(f'low zooms: {low_zooms()} tiles', flush=True)
+    return {'done': n, 'failed': bad, 'left': len(todo) - n}
+
+
+# === SECTION: store ===
+
+def db_path(name: str) -> Path:
+    return Path(os.environ.get('TERRAIN_TILES_DIR') or Path(__file__).resolve().parent / 'data') / f'{name.replace("-", "_")}.sqlite'
+
+
+def _open_rw(name: str) -> sqlite3.Connection:
+    p = db_path(name); p.parent.mkdir(parents=True, exist_ok=True); new = not p.exists(); c = sqlite3.connect(p, timeout=60); algo = SETS[name]['algo']
+    if new:
+        c.execute('PRAGMA page_size=512')
+    for q in _SCHEMA:
+        c.execute(q)
+    c.execute('INSERT OR IGNORE INTO meta VALUES ("algo", ?)', (algo,)); c.commit()
+    if c.execute('SELECT v FROM meta WHERE k="algo"').fetchone()[0] != algo:
+        raise SystemExit(f'{p} was built by another algorithm; move it away first')
+    return c
+
+
+def _ro(name: str):
+    p = db_path(name)
+    return sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=5) if p.exists() else None
+
+
+def status(name: str) -> dict:
+    c = _ro(name)
+    if c is None:
+        return {'ready': False, 'complete': False}
+    m = dict(c.execute('SELECT k, v FROM meta')); n, t, b, ts = c.execute('SELECT count(*), sum(tiles), sum(bytes), max(ts) FROM unit').fetchone(); c.close(); want = int(m.get('units') or 0)
+    v = hashlib.blake2b(repr((m.get('algo'), m.get('dataset'), n, t, b, ts, m.get('low'))).encode(), digest_size=5).hexdigest(); low = int(m.get('low') or 0)
+    return {'ready': bool(n), 'version': v, 'algo': m.get('algo'), 'dataset': m.get('dataset'), 'units': n, 'units_total': want, 'complete': n >= want > 0 and (name != 'height' or low > 0),
+            'tiles': (t or 0) + low, 'mb': round((b or 0) / 1e6, 1), 'file_mb': round(db_path(name).stat().st_size / 1e6, 1), 'built_at': ts}
+
+
+def check(name: str) -> dict:
+    """Before the copy goes live: database intact, every unit has its tiles, a sample decodes and has hard alpha."""
+    from PIL import Image
+    c = _ro(name); s = status(name); ok = c.execute('PRAGMA quick_check').fetchone()[0]; n = c.execute('SELECT count(*) FROM tile').fetchone()[0]; bad = 0
+    for _, d in c.execute('SELECT id, data FROM tile WHERE id % 97 = 0'):
+        try:
+            im = Image.open(io.BytesIO(d)); bad += im.size != (T, T) or ('A' in im.mode and not np.isin(np.asarray(im.getchannel('A')), (0, 255)).all())
+        except Exception:  # noqa: BLE001
+            bad += 1
+    c.close()
+    return {**s, 'sqlite': ok, 'tiles_found': n, 'bad_in_sample': bad, 'ok': ok == 'ok' and n == s['tiles'] and not bad and s['complete']}
+
+
+def get(name: str, z: int, x: int, y: int) -> bytes | None:
+    c = _ro(name)
+    if c is None:
+        return None
+    try:
+        r = c.execute('SELECT data FROM tile WHERE id=?', (tid(z, x, y),)).fetchone()
+    finally:
+        c.close()
+    return r[0] if r else None
+
+
+# === SECTION: HTTP ===
+
+_NAMES = '<any("height", "slope-1m", "traces-1m"):name>'
+
+
+@bp.route(f'/tiles/{_NAMES}/<int:z>/<int:x>/<int:y>.<any(avif, webp, png):ext>')
+def tile(name, z, x, y, ext):
+    q = SETS[name]; z0, z1 = q['z']
+    if ext not in (q['tiles'], 'webp'):
+        return jsonify({'error': f'{name} comes as {q["tiles"]} or webp'}), 404
+    if not (z0 <= z <= z1 and x < 2 ** z and y < 2 ** z):
+        return jsonify({'error': f'z must be {z0}..{z1}, x and y inside the tile grid (512 px tiles)'}), 400
+    try:
+        b = get(name, z, x, y)
+    except sqlite3.Error as e:
+        log.warning('%s: %s', name, e); r = jsonify({'error': 'store unavailable'}); r.status_code = 503; r.headers['Retry-After'] = '60'; r.headers['Access-Control-Allow-Origin'] = '*'
+        return r
+    h = {'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=604800' if b else 'public, max-age=3600'}
+    if b is None:
+        return Response(status=204, headers=h)
+    h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('' if ext == q['ext'] else '-' + ext[0]) + '"'
+    if request.headers.get('If-None-Match') == h['ETag']:
+        return Response(status=304, headers=h)
+    return Response(convert(name, b, ext), mimetype=f'image/{ext}', headers=h)
+
+
+@bp.route(f'/tiles/{_NAMES}.json')
+def tilejson(name):
+    q = SETS[name]; base = request.url_root.rstrip('/')
+    if request.headers.get('X-Forwarded-Proto') == 'https' and base.startswith('http://'):
+        base = 'https://' + base[7:]
+    s = status(name); v = f"?v={s['version']}" if s.get('version') else ''; u = lambda e: f'{base}/tiles/{name}/{{z}}/{{x}}/{{y}}.{e}{v}'     # noqa: E731
+    r = jsonify({'tilejson': '3.0.0', 'name': f'srtm-lidar-at {q["title"]}', 'scheme': 'xyz', 'format': q['tiles'], 'tileSize': T, 'tiles': [u(q['tiles'])], 'tiles_webp': [u('webp')],
+                 'qgis_uri': 'type=xyz&url=' + quote(u(q['qgis']), safe=':/{}') + f'&zmin={q["z"][0]}&zmax={q["z"][1]}&tilePixelRatio=2' + ('&interpretation=maptilerterrain' if name == 'height' else ''),
+                 'minzoom': q['z'][0], 'maxzoom': q['z'][1], 'bounds': list(BOUNDS), 'leaflet': {'tileSize': T, 'zoomOffset': -1}, **q['extra'],
+                 'alpha': '0 or 255; transparent outside Austria and where the terrain model has no data; empty tiles answer 204',
+                 'attribution': 'BEV ALS DTM (CC BY 4.0, bearbeitet); Staatsgrenze © OpenStreetMap contributors (ODbL)', 'status': s})
+    r.headers['Cache-Control'] = 'public, max-age=300'; r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
+
+
+def main() -> int:
+    a = argparse.ArgumentParser(description=__doc__.split('\n')[0]); a.add_argument('--build', nargs='+', choices=list(SETS)); a.add_argument('--workers', type=int, default=2)
+    a.add_argument('--units', help='x,y;x,y (z 12): only these'); a.add_argument('--status', action='store_true'); a.add_argument('--check', choices=list(SETS)); o = a.parse_args(); logging.basicConfig(level=logging.WARNING)
+    if o.build:
+        r = build(o.build, o.workers, {tuple(map(int, u.split(','))) for u in o.units.split(';')} if o.units else None); print(json.dumps(r))
+        return 1 if r['failed'] or r['left'] else 0
+    r = check(o.check) if o.check else {n: status(n) for n in SETS}; print(json.dumps(r, indent=1))
+    return 0 if r.get('ok', True) else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
