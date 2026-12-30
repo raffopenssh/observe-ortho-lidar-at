@@ -192,15 +192,19 @@ def _boxes(ux: int, uy: int, read_plan=None) -> list:
     return out
 
 
-def base_block(z: np.ndarray, box, E, N) -> tuple:
-    """(slope deg, grey, ok) at the points from the 1 m heights of *box*; pixel (0, 0) is centred on (box[0], box[3])."""
+def base_block(z: np.ndarray, box, E, N, keep: dict | None = None) -> tuple:
+    """(slope deg, grey, ok) at the points from the 1 m heights of *box*; pixel (0, 0) is centred on (box[0], box[3]).
+    *keep* gets the filled heights, the slope and d on the 1 m grid (for the cell columns)."""
     from scipy.fft import next_fast_len
     from scipy.ndimage import map_coordinates
     bad = np.isnan(z); gaps = bool(bad.any()); z = fill(z) if gaps else z; rc = np.stack([box[3] - N, E - box[0]]); f = lambda a, r=rc: map_coordinates(a, r, order=1, output=np.float32)     # noqa: E731
     p = [next_fast_len(n, True) - n for n in z.shape]; w = lambda a, m: np.pad(a, ((0, p[0]), (0, p[1])), m)       # noqa: E731
     d, s = relief(w(z, 'edge'), w(~bad, 'edge') if gaps else None)
     ok = f(bad.astype(np.float32)) <= 0.01 if gaps else np.ones(E.shape, bool)              # as in hillshade_1m.sample
-    return f(horn(z), rc - 1), f(grey(d, s)[:z.shape[0], :z.shape[1]]), ok
+    h = horn(z); g = grey(d, s)[:z.shape[0], :z.shape[1]].astype(np.float32); del s
+    if keep is not None:
+        keep.update(bad=bad, z=z, slope=np.pad(h, 1, 'edge').astype(np.float32), d=d[:z.shape[0], :z.shape[1]].astype(np.float32))
+    return f(h, rc - 1), f(g), ok
 
 
 def cut(name: str, v: np.ndarray, a: np.ndarray, z: int, x: int, y: int, down: int) -> tuple:
@@ -324,10 +328,10 @@ def unit_1m(ux: int, uy: int, read=None, more: bool = True) -> dict:
         f = read; read = lambda _, b: f(b)     # noqa: E731
     flat = _Flat(read, ux, uy); D = tc.MARGIN - MARGIN if more else 0; ids, cols, err, done = [], [], None, []
     for j, i, ins, box in bl:
-        big = (box[0] - D, box[1] - D, box[2] + D, box[3] + D); w = read('DTM', big); z = w[D:w.shape[0] - D, D:w.shape[1] - D] if D else w
-        if np.isnan(z).all():
+        big = (box[0] - D, box[1] - D, box[2] + D, box[3] + D); w = read('DTM', big); pre = {} if more and err is None else None
+        if np.isnan(w[D:w.shape[0] - D, D:w.shape[1] - D] if D else w).all():
             continue
-        x, y = ux * k + i, uy * k + j; E, N = grid(16, x, y, BLOCK); a, b, ok = base_block(z, box, E, N); ok &= ins; s = np.s_[j // BLOCK * h:(j // BLOCK + 1) * h, i // BLOCK * h:(i // BLOCK + 1) * h]; done.append((j, i))
+        x, y = ux * k + i, uy * k + j; E, N = grid(16, x, y, BLOCK); a, b, ok = base_block(w, big, E, N, pre); del E, N, w; ok &= ins; s = np.s_[j // BLOCK * h:(j // BLOCK + 1) * h, i // BLOCK * h:(i // BLOCK + 1) * h]; done.append((j, i))
         for n, v, no in (('slope-1m', a, 0), ('traces-1m', b, 150)):
             t, v, q = cut(n, np.where(ok, v, no).astype(np.float32), ok, 16, x, y, 14); out[n] += t; low[n][s] = np.where(q, v, no); A[s] = q
         if more:
@@ -340,7 +344,7 @@ def unit_1m(ux: int, uy: int, read=None, more: bool = True) -> dict:
                         for de, dn in ((0, 0), (11, 0), (-11, 0), (0, 11), (0, -11)):
                             q |= austria_mask.inside(e + de, n + dn)
                         return q & (np.floor((lon + 180) / 360 * m) == X) & (np.floor((1 - np.arcsinh(np.tan(np.radians(lat))) / math.pi) / 2 * m) == Y)
-                    p, c = tc.block(w, big, own); ids.append(p); cols.append(c)
+                    p, c = tc.block(pre, big, own); pre = None; ids.append(p); cols.append(c)
                 except Exception as q:  # noqa: BLE001 — columns may fail, tiles may not
                     err = f'{type(q).__name__}: {q}'
     for n in names:

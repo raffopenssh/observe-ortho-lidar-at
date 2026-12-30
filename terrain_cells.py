@@ -97,12 +97,10 @@ def lattice(E: np.ndarray, N: np.ndarray, reach: float) -> tuple:
     return ids, X, Y, find, ll
 
 
-def block(z: np.ndarray, box, own) -> tuple:
-    """(ids, {column: values}) of the cells with ``own(lon, lat, E, N)``; *z* covers *box* at 1 m, pixel (0, 0) centred on (box[0], box[3])."""
-    import terrain_tiles as tt
-    bad = np.isnan(z); z = tt.fill(z).astype(np.float32); R, C = (n - n % 2 for n in z.shape); s = np.zeros_like(z); s[1:-1, 1:-1] = tt.horn(z)
-    from scipy.fft import next_fast_len
-    p = [next_fast_len(n, True) - n for n in z.shape]; d, _ = tt.relief(np.pad(z, ((0, p[0]), (0, p[1])), 'edge')); d = d[:z.shape[0], :z.shape[1]]
+def block(pre: dict, box, own) -> tuple:
+    """(ids, {column: values}) of the cells with ``own(lon, lat, E, N)``; *pre*: what
+    ``terrain_tiles.base_block`` kept (z, slope, d, bad), covering *box* at 1 m, pixel (0, 0) centred on (box[0], box[3])."""
+    z, s, d, bad = pre['z'].astype(np.float32), pre['slope'], pre['d'], pre['bad']; R, C = (n - n % 2 for n in z.shape)
     two = lambda a: a[:R, :C].reshape(R // 2, 2, C // 2, 2).mean((1, 3), dtype=np.float32).ravel()          # noqa: E731
     E, N = np.meshgrid(box[0] + 0.5 + 2.0 * np.arange(C // 2), box[3] - 0.5 - 2.0 * np.arange(R // 2)); ids, X, Y, find, ll = lattice(E, N, math.hypot(R, C) / 2 - MARGIN + 40)
     at = find(E.ravel(), N.ravel()); g = at >= 0; cnt = lambda a: np.bincount(at[g], a[g], ids.size)         # noqa: E731

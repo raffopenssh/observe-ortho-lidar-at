@@ -42,6 +42,7 @@ from pathlib import Path
 import numpy as np
 from flask import Blueprint, Response, jsonify, request
 
+import hillshade_low as low
 import hillshade_pyramid as pyramid
 import mem_lru
 import service_guard as sg
@@ -393,7 +394,7 @@ def _lookup(key: str):
     return b
 
 
-def _render_cached(z, x, y, kind, kgs, key) -> bytes:
+def _render_cached(z, x, y, kind, kgs, key, make=None) -> bytes:
     """Single-flight render: concurrent requests for one tile wait for the
     first renderer instead of each burning a gate slot."""
     while True:
@@ -412,7 +413,7 @@ def _render_cached(z, x, y, kind, kgs, key) -> bytes:
             continue        # the renderer failed; try to become the renderer
         try:
             with _render_gate:
-                png = render(z, x, y, kind, kgs=kgs) or _EMPTY
+                png = (make() if make else render(z, x, y, kind, kgs=kgs)) or _EMPTY
             _png_cache.put(key, (png,))
             _disk_put(key, png)
             return png
@@ -511,8 +512,59 @@ def _png_resp(png, src, t0, version, stale=False):
     return r
 
 
+def _busy(code, retry, what):
+    r = jsonify({'error': what}); r.status_code = code
+    r.headers['Retry-After'] = str(int(math.ceil(retry))); r.headers['Cache-Control'] = 'no-store'; r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
+
+
+def _low_resp(d, z, x, y):
+    """The set of hillshade_low: z 7-13 read, z 14-17 enlarged on request (cached like the rendered tiles)."""
+    if not (low.Z0 <= z <= low.ZTOP and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        return jsonify({'error': f'z must be {low.Z0}..{low.ZTOP}, x and y inside the tile grid'}), 400
+    t0 = time.monotonic(); v = d['version']; src = 'prebuilt'
+    try:
+        if z <= low.Z1:
+            png = low.tile(z, x, y) or _EMPTY
+        else:
+            key = f'hillshade/{z}/{x}/{y}/low-{v}'; png = _lookup(key); src = 'hit'
+            if png is None:
+                sg.WATCHDOG.check(); ok, _, retry = _render_limit.take(sg.client_key(request)); src = 'render'
+                if not ok:
+                    return _busy(429, retry, 'rate_limited')
+                png = _render_cached(z, x, y, 'hillshade', None, key, make=lambda: low.tile(z, x, y))
+    except sg.Overloaded as e:
+        return _busy(503, e.retry_after, 'overloaded')
+    except Exception as e:  # noqa: BLE001
+        log.exception('hillshade_low %d/%d/%d: %s', z, x, y, e)
+        return _busy(503, 60, 'store unavailable')
+    r = _png_resp(png, src, t0, v, stale=request.args.get('v') != v); r.headers['X-Resolution-M'] = '13'; r.headers['X-Native-Maxzoom'] = str(low.Z1)
+    return r
+
+
+def _low_json(d):
+    base = request.url_root.rstrip('/')
+    if request.headers.get('X-Forwarded-Proto') == 'https' and base.startswith('http://'):
+        base = 'https://' + base[7:]
+    from urllib.parse import quote
+    u = f'{base}/tiles/hillshade/{{z}}/{{x}}/{{y}}.png?v={d["version"]}'
+    r = jsonify({'tilejson': '3.0.0', 'name': 'srtm-lidar-at hillshade', 'scheme': 'xyz', 'format': 'png', 'version': d['version'], 'tiles': [u], 'tiles_webp': [],
+                 'qgis_uri': 'type=xyz&url=' + quote(u, safe=':/{}') + f'&zmin={low.Z0}&zmax={low.ZTOP}', 'minzoom': low.Z0, 'maxzoom': low.ZTOP, 'tileSize': 256, 'bounds': list(low.BOUNDS), 'native_maxzoom': low.Z1,
+                 'oversampling': f'z > {low.Z1} is z {low.Z1} enlarged',
+                 'encoding': {'flat': FLAT_GREY, 'light': 'azimuths 225, 270, 315, 360, altitude 45, weighted by sin^2(aspect - azimuth)', 'exaggeration': d['exaggeration'],
+                              'source': 'BEV 1 m terrain model, heights averaged to each zoom, then shaded'},
+                 'alpha': '0 or 255; transparent outside Austria and where the terrain model has no data; empty tiles answer 204',
+                 'attribution': 'BEV ALS DTM (CC BY 4.0, bearbeitet); Staatsgrenze © OpenStreetMap contributors (ODbL)',
+                 'status': {'ready': True, 'complete': True, 'version': d['version'], 'built_at': d['built_at'], 'zooms': d['zooms']}})
+    r.headers['Cache-Control'] = 'public, max-age=300'; r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
+
+
 @bp.route('/tiles/hillshade/<int:z>/<int:x>/<int:y>.png')
 def hillshade_tile(z, x, y):
+    d = low.doc()
+    if d:
+        return _low_resp(d, z, x, y)
     if pyramid.ZMIN <= z < ZMIN:
         return _pyramid_resp(z, x, y)
     return _tile_resp(z, x, y, 'hillshade')
@@ -583,6 +635,9 @@ def _tilejson(kind):
 
 @bp.route('/tiles/hillshade.json')
 def hillshade_tilejson():
+    d = low.doc()
+    if d:
+        return _low_json(d)
     return _tilejson('hillshade')
 
 
