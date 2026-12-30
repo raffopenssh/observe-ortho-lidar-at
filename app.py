@@ -84,6 +84,8 @@ import llm_api as _llm_api  # read-only sibling-service contract (prewarm, trees
 app.register_blueprint(_llm_api.bp)
 import hillshade_tiles as _hs_tiles  # /tiles/hillshade|slope/z/x/y.png from grid25
 app.register_blueprint(_hs_tiles.bp)
+import hillshade_1m as _h1m  # /tiles/hillshade-1m/z/x/y.avif, prebuilt (docs/hillshade-1m.md)
+app.register_blueprint(_h1m.bp)
 
 # Per-endpoint byte accounting (inbound Flask + outbound requests) —
 # feeds /api/v1/net_stats. Installed first so every hook/call is metered.

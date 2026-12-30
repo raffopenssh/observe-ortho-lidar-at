@@ -77,3 +77,5 @@ data/public_req.jsonl*
 data/body_cache/
 data/.public_recycle
 data/height_mosaic_enabled
+data/hillshade_1m.sqlite*
+data/tree_slope_peer.sqlite*

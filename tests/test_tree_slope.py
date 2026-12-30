@@ -75,6 +75,37 @@ def test_store_and_combine():
     p.unlink(); T._snap.update(t=0.0)
 
 
+def test_peer_run_and_install():
+    """The national run (all heights, cells from 46 deg) made on a VM without the corpus, taken over twice."""
+    class Src:                                  # stands in for the public containers and for the corpus
+        def digest(self, kg): return 'd1'
+        def apices(self, kg, min_h=0.0): return tuple(a[V[2] >= min_h] for a in V)
+    class Ras:                                  # tilted plane with a 20 m cliff, trees of height h on it
+        def read(self, layer, b):
+            xx, yy = np.meshgrid(np.arange(b[0], b[2]), np.arange(b[3], b[1], -1)); g = xx * 0.5 + np.where(xx > 4650050, 20.0, 0.0)
+            if layer == 'DSM':
+                for a, c, h in zip(V[0], V[1], V[2]):
+                    g = g + np.where((xx == a) & (yy == c), h, 0.0)
+            return g.astype(np.float32)
+    x = np.array([4650020, 4650050, 4650080, 4650020, 4650090], np.int32); y = np.array([2750020, 2750050, 2750080, 2750090, 2750020], np.int32)
+    V = (x, y, np.array([12.0, 20.0, 50.0, 2.0, 30.0], np.float32), np.array([50, 60, 80, 80, 20], np.uint8))
+    db = os.environ['TREE_SLOPE_DB']; peer = db + '.peer'; T.SRC = Src()
+    try:
+        os.environ['TREE_SLOPE_DB'] = peer; r = T.rate_kg('1', 3.0, rasters=Ras(), flags=False, band=T.WIDE)
+        assert r['n_measured'] == 3, r                                      # not the 2 m tree, not the one at 20 deg
+        os.environ['TREE_SLOPE_DB'] = db; T._snap['t'] = 0.0
+        a = T.install(peer, flags=False); assert (a['installed'], a['measurements'], a['dropped']) == (1, 3, 0), a
+        assert T.install(peer, flags=False)['same'] == 1                    # resumable: nothing to do
+        T._snap['t'] = 0.0; q = T.rows('1', x, y, V[3]); assert q['src'].tolist() == [1, 1, 1, 0, 0]
+        assert q['risk'].tolist() == [T.LOW, T.HIGH, T.LOW, T.HIGH, T.LOW], q      # cliff foot: high although 60 deg says medium
+        assert len(T.consumer()['exceptions']['rows']) == 1                 # only the 50 m tree is listed
+        assert T._in_measured(T.load('1'), np.array([5], np.uint64)).tolist() == [False]
+        V = tuple(v[1:] for v in V); os.unlink(db); T._snap['t'] = 0.0
+        assert T.install(peer, flags=False)['dropped'] == 1                 # a tree that is gone takes its measurement along
+    finally:
+        T.SRC = None; os.environ['TREE_SLOPE_DB'] = db; Path(db).unlink(missing_ok=True); Path(peer).unlink(missing_ok=True); T._snap['t'] = 0.0
+
+
 def test_machine_report_hides_nothing():
     """``wrong_height`` from a person hides the tree; the same claim from auto-slope must not."""
     import public_flags as pf

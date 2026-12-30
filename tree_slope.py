@@ -62,6 +62,8 @@ HIGH_LOSS, HIGH_RANGE, HIGH_SLOPE = 8.0, 14.0, 65.0
 MED_LOSS, MED_SLOPE = 5.0, 52.0
 T_MED, T_HIGH = 58, 64          # deg: stage-1 classes on the cell slope_p90 (255 = unknown -> not rated)
 BAND = (52, 76)                 # deg: stage 1 is uncertain here -> stage 2 (outside it both agree)
+WIDE = (46, 255)                # deg: the national run (tree_slope_build); holds 99.8 % of all 1 m-high trees, any height
+EXC_MIN_H = 45.0                # m: measured trees listed one by one for consumers of the bins (lower ones: millions)
 LOSS_AT = ((5, 15, 25, 35, 45, 55, 65, 75, 85), (0.5, 1.0, 1.5, 2.2, 3.0, 4.5, 6.5, 13.8, 29.0))    # median loss (m) per cell slope
 SOURCES = ('cell_slope', 'dtm_1m')
 RISKS = ('low', 'medium', 'high')
@@ -225,10 +227,15 @@ def terrain_loss(s90) -> np.ndarray:
     return np.where(s == 255, np.nan, np.round(np.interp(s, *LOSS_AT), 1)).astype(np.float32)
 
 
+SRC = None                      # tree_slope_build.Public on a VM without the corpus: apices(kg, min_h), digest(kg)
+
+
 def apices(kg: str, min_h: float = 0.0) -> tuple:
     """Apices of a KG file as served, hidden ones included: x, y (i32), h_m, cell slope_p90 (255 = null).
     ``min_h`` > 0 opens only the chunks whose tallest object (chunk index) reaches it, or that touch such a
     chunk (an apex can move to the neighbour cell), and returns only the apices >= min_h."""
+    if SRC is not None:
+        return SRC.apices(kg, min_h)
     import cells_api as ca
     import ne_trees as nt
     hdr = ca.header(kg, with_chunks=True)
@@ -346,7 +353,7 @@ class Rasters:
             self._drop(k)
 
 
-def _todo(kg: str, min_h: float, bbox=None, every: bool = False, full: bool = True) -> dict:
+def _todo(kg: str, min_h: float, bbox=None, every: bool = False, full: bool = True, band=BAND) -> dict:
     """What a run has to do for one KG, from local data only.  ``full`` = all apices (needed to locate)."""
     x, y, h, s90 = apices(kg, 0.0 if full else min_h)
     k = keys_of(x, y); old = load(kg, raw=True); have = np.zeros(k.size, bool)
@@ -354,7 +361,7 @@ def _todo(kg: str, min_h: float, bbox=None, every: bool = False, full: bool = Tr
         have = np.isin(k, old['key'])
     want = ~have & (h >= min_h)
     if not every:
-        want &= (s90 >= BAND[0]) & (s90 < BAND[1])
+        want &= (s90 >= band[0]) & (s90 < band[1])
     if bbox is not None:
         want &= (x >= bbox[0]) & (y >= bbox[1]) & (x <= bbox[2]) & (y <= bbox[3])
     return {'x': x, 'y': y, 'h': h, 's90': s90, 'key': k, 'old': old, 'read': np.flatnonzero(want)}
@@ -375,10 +382,10 @@ def _kept(t: dict) -> dict:
     return {c: o[c][k] for c in ('key', *_METRICS)}
 
 
-def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = None, flags: bool = True, every: bool = False) -> dict:
-    """Measure the uncertain apices >= ``min_h`` of one KG on the 1 m DTM and store the run."""
+def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = None, flags: bool = True, every: bool = False, band=BAND) -> dict:
+    """Measure the apices >= ``min_h`` in cells of slope ``band`` of one KG on the 1 m DTM and store the run."""
     t0 = time.time(); kg = str(kg).zfill(5)
-    t = _todo(kg, min_h, bbox, every); x, y, h = t['x'], t['y'], t['h']; t['all_keys'] = True
+    t = _todo(kg, min_h, bbox, every, band=band); x, y, h = t['x'], t['y'], t['h']; t['all_keys'] = True
     if not t['read'].size:
         return write(kg, t, _kept(t), {'min_h': float(min_h), 'windows': 0, 'mb': 0.0}, t0, flags)
     ql = np.full(x.size, NODATA, np.uint8); qr = ql.copy(); qs = ql.copy(); how = np.zeros(x.size, np.uint8); done = np.zeros(x.size, bool)
@@ -446,6 +453,8 @@ def _xy(k) -> tuple:
 
 
 def _digest(kg: str):
+    if SRC is not None:
+        return SRC.digest(kg)
     import cells_api as ca
     h = ca.header(kg)
     return None if h is None else str(h.get('neo1_digest')) + ca._pos_fix.tag(kg)
@@ -509,7 +518,7 @@ def write(kg: str, t: dict, m: dict, info: dict, t0: float, flags: bool = True) 
            'n_open': int((band & ~k).sum()), 'h_max': float(h.max()) if h.size else None, 'h_max_ok': float(ok.max()) if ok.size else None,
            'ts': int(time.time()), 'sig': hashlib.sha1(blob).hexdigest()[:12], 'seconds': round(time.time() - t0, 1), **info}
     # measured apices whose class differs from the cell's: what a consumer of the bins cannot derive itself
-    j = np.flatnonzero((r['src'] == 1) & (risk != terrain_class(s90))); exc = []
+    j = np.flatnonzero((r['src'] == 1) & (risk != terrain_class(s90)) & (h >= EXC_MIN_H)); exc = []
     if j.size:
         import ne_rebin
         exc = list(zip([kg] * j.size, ne_rebin.cells_of_xy(x[j], y[j]).astype(np.int64).tolist(),
@@ -618,7 +627,7 @@ def _snapshot() -> dict:
 
 
 def load(kg: str, raw: bool = False) -> dict | None:
-    """1 m measurements of one KG (key, metrics, how, risk, cells) or None."""
+    """1 m measurements of one KG (key, metrics, how, risk) or None."""
     kg = str(kg).zfill(5); sn = _snapshot(); sig = sn['sig'].get(kg)
     if sig is None:
         return None
@@ -629,10 +638,8 @@ def load(kg: str, raw: bool = False) -> dict | None:
             _lru.move_to_end(kg)
             return v[1]
     try:
-        import ne_rebin
         c = _conn(); b = c.execute('SELECT data FROM kg WHERE kg=?', (kg,)).fetchone(); c.close()
         d = unpack(b[0]); d['risk'] = classes(d)
-        d['cells'] = np.unique(ne_rebin.cells_of_xy(*_xy(d['key']))).astype(np.uint64)
     except Exception as e:  # noqa: BLE001 — a bad row must never break /trees/bbox: stage 1 answers
         log.warning('tree_slope %s: %s', kg, e); d = None
     with _lock:
@@ -640,6 +647,16 @@ def load(kg: str, raw: bool = False) -> dict | None:
         while len(_lru) > CACHE_KGS:
             _lru.popitem(last=False)
     return d
+
+
+def _in_measured(s: dict, ids) -> np.ndarray:
+    """Which cells hold a measured apex.  The cell list costs 0.3 s in a large KG: built for the national
+    passes on first use, never for /trees/bbox."""
+    if 'cells' not in s:
+        import ne_rebin
+        s['cells'] = np.unique(ne_rebin.cells_of_xy(*_xy(s['key']))).astype(np.uint64)
+    c = s['cells']
+    return c[np.minimum(np.searchsorted(c, ids), c.size - 1)] == ids
 
 
 def released(kg: str) -> np.ndarray:
@@ -679,7 +696,9 @@ def consumer() -> dict:
             'median_height_error': {'slope_p90': list(LOSS_AT[0]), 'm': list(LOSS_AT[1])},
             'apply': 'class of every apex in a cell = high if slope_p90 >= high_from, medium if >= medium_from, else low (255 = not rated); '
                      'then exceptions, then cells_released (high becomes low)',
-            'exceptions': {'fields': ['cell', 'tree_h', 'h_risk'], 'note': 'tree_h = u8 x0.5 m, the entry of that cell in the bins column tree_h',
+            'exceptions': {'fields': ['cell', 'tree_h', 'h_risk'], 'min_height_m': EXC_MIN_H,
+                           'note': 'tree_h = u8 x0.5 m, the entry of that cell in the bins column tree_h; lower trees are measured too, '
+                                   'but not listed: their final class is h_risk of /api/v1/trees/bbox',
                            'rows': [[f'{a:x}', b, RISKS[r]] for a, b, r in exc]},
             'cells_released': [f'{a:x}' for a in sorted(_snapshot()['rej'])]}
 
@@ -719,7 +738,7 @@ def high_words(kg: str, ids, s90, cell_row, words) -> np.ndarray:
         return out
     s = load(kg); rel = released(kg); ids = np.asarray(ids).astype(np.uint64)
     if s is not None and s['key'].size:
-        j = np.flatnonzero(np.isin(ids, s['cells'])[cell_row])
+        j = np.flatnonzero(_in_measured(s, ids)[cell_row])
         if j.size:
             import cells_api as ca
             u, inv = np.unique(cell_row[j], return_inverse=True)
@@ -816,22 +835,27 @@ def sync(min_h: float = MIN_H, budget_s: float = 3000.0, flags: bool = True, max
     return out
 
 
-def install(path, flags: bool = True) -> dict:
+def install(path, flags: bool = True, quiet: bool = True) -> dict:
     """Take over the measurements of a store made on a peer.  They belong to a position on the ground, so
-    they stay valid across file versions; one without an apex at its place is dropped."""
-    c = _conn(path=path); out = {'installed': 0, 'measurements': 0, 'dropped': 0, 'refused': []}
-    for kg, metric, min_h, b in c.execute('SELECT kg, metric, min_h, data FROM kg WHERE length(data)>0').fetchall():
-        if metric != METRIC_ID or _digest(kg) is None:
+    they stay valid across file versions; one without an apex at its place is dropped.  Resumable: a KG whose
+    measurements are all here already is skipped."""
+    c = _conn(path=path); out = {'installed': 0, 'same': 0, 'measurements': 0, 'dropped': 0, 'refused': []}
+    have = {r['kg']: r for r in runs()}
+    for (kg,) in c.execute('SELECT kg FROM kg WHERE length(data)>0 ORDER BY kg').fetchall():
+        metric, sig, b = c.execute('SELECT metric, sig, data FROM kg WHERE kg=?', (kg,)).fetchone()
+        dig = _digest(kg); r = have.get(kg)
+        if metric != METRIC_ID or dig is None:
             out['refused'].append(kg)
             continue
-        t = _todo(kg, min_h, full=False); t['all_keys'] = True; d = unpack(b); o = _kept(t)
-        if min_h > 0:
-            k = np.isin(d['key'], t['key'])
-        else:
-            k = np.ones(d['key'].size, bool)
-        new = k & ~np.isin(d['key'], o['key'])
-        write(kg, t, {q: np.concatenate([o[q], d[q][new]]) for q in o}, {'min_h': float(min_h), 'windows': 0, 'mb': 0.0}, time.time(), flags)
+        if r and r['sig'] == sig and (r['digest'], r['rule']) == (dig, RULE_ID):
+            out['same'] += 1
+            continue
+        t = _todo(kg, 0.0, full=True); t['all_keys'] = True; d = unpack(b); o = _kept(t)
+        k = np.isin(d['key'], t['key']); new = k & ~np.isin(d['key'], o['key'])
+        write(kg, t, {q: np.concatenate([o[q], d[q][new]]) for q in o}, {'min_h': MIN_H, 'windows': 0, 'mb': 0.0}, time.time(), flags)
         out['installed'] += 1; out['measurements'] += int(new.sum()); out['dropped'] += int((~k).sum())
+        if not quiet and out['installed'] % 50 == 0:
+            print('tree_slope install:', {q: v for q, v in out.items() if q != 'refused'}, flush=True)
     c.close()
     return out
 
@@ -887,7 +911,7 @@ if __name__ == '__main__':
         from rasterio.warp import transform_bounds
         box = transform_bounds('EPSG:4326', 'EPSG:3035', *map(float, a.bbox.split(',')))
     for f in a.install:
-        print(json.dumps(install(f, not a.no_flags)), flush=True)
+        print(json.dumps(install(f, not a.no_flags, quiet=False)), flush=True)
     if a.plan:
         print(json.dumps(plan(a.min_h, a.kg or None)))
     elif a.kg:

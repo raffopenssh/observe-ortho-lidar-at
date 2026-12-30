@@ -45,6 +45,11 @@ try:
 except Exception as e:  # noqa: BLE001
     log.warning('hillshade tiles unavailable: %s', e)
 try:
+    import hillshade_1m as _h1m
+    app.register_blueprint(_h1m.bp)             # /tiles/hillshade-1m/z/x/y.avif: finished bytes from one SQLite file
+except Exception as e:  # noqa: BLE001
+    log.warning('hillshade 1 m unavailable: %s', e)
+try:
     import cells_api as _cells                   # /api/v1/cells*, /api/v1/kg/<code>/cells (docs/ne-public-api.md)
     app.register_blueprint(_cells.cells_bp)
 except Exception as e:  # noqa: BLE001
