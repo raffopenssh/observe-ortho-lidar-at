@@ -818,7 +818,7 @@ Stable links: this section = /api/v1/docs/method (text), /#how-made (HTML).
 ## Trees, landmarks, buildings (points in a bbox)
 
 GET /api/v1/trees/stats[?include_high_risk=1]  how many trees: the national summary (≈2 KB gz, max-age 3600)
-    {{apices, left_out_high_risk, high_risk_at_least[12], height_bands[{{band, min_m, max_m, apices, share}}], at_least[{{min_height_m, apices}}],
+    {{border_trees (true = trees near municipality borders that only a neighbour's file holds are counted), apices, left_out_high_risk, high_risk_at_least[12], height_bands[{{band, min_m, max_m, apices, share}}], at_least[{{min_height_m, apices}}],
      area_km2, apices_per_ha, forest_cover_km2, by_elevation[{{elev_min_m, elev_max_m, area_km2, apices,
      apices_per_ha, share_ge_30m, height_mean_m_approx}}], by_state[{{state_code, state_name, kgs, apices}}],
      accounting{{stored_raw, border_duplicates, hidden_by_realistic_filter, added_trees}}, tree_segments,

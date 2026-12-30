@@ -132,7 +132,7 @@ def compute(include_high_risk: bool = False) -> dict | None:
         'apices_per_ha': round(total / (area_km2 * 100), 2) if area_km2 else None,
         'forest_cover_km2': round(forest_km2, 1) if forest_km2 is not None else None,
         'by_elevation': by_elev,
-        'kgs': m.get('kgs'), 'gen': m.get('gen'), 'epoch': m.get('epoch'), 'built_at': m.get('built_at'),
+        'kgs': m.get('kgs'), 'border_trees': bool(m.get('added')), 'gen': m.get('gen'), 'epoch': m.get('epoch'), 'built_at': m.get('built_at'),
         'source': '/api/v1/cells/national?res=8&fields=tree_n,tree_hh,tree_hh_high,elev_mean,n_obs',
     }
 
