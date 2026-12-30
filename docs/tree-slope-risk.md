@@ -101,3 +101,16 @@ Bump `RULE_ID` with any threshold change: ETags and the national generation foll
 * On ordinary slopes h_up reads too low.
 * A better stem-foot estimate was not adopted, see Evidence.
 * Data age is separate: `als_year` tells the flight year.
+
+## Finding the apex pixel again (every tree is placed)
+
+The store needs the 1 m pixel an apex was measured on. Positions are served in whole metres, and the product was
+stitched from processing tiles whose grids lie 1-2 px apart. Where two tiles overlap (100 m), apices of both frames
+alternate and heights are feather-blended from both tiles, so the exact height can exist on no pixel. Shown in KG 22031:
+a blend of the two frames reproduces 97-100 % of the heights in the core of the overlap, chance is 10-15 %.
+
+The first matcher (national run until 30 Dec 2026) expected one frame per neighbourhood and an unblended height. It gave up
+on 384 of 2.36 M measured trees (0.02 %, 80 % of them in KGs 22022, 18113, 22031), which stayed on stage 1. `locate` now
+takes the frame of the nearest sure apex there and `_settle` picks the crown top within 4 px: `how` 1 = height
+reproduced, 3 = placed. Nothing over valid terrain stays unrated. Codes 0 / 2 are from the first matcher;
+`tree_slope_build.py` measures KGs with any 0 or at least three 2 again after the national run. Test: `test_tile_overlap_every_tree_is_placed`.

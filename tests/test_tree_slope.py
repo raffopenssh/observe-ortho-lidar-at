@@ -58,7 +58,22 @@ def test_locate_shifted_patch():
     h = np.round(g[r, c] * 4) / 4
     rr, cc, how = T.locate(g, r + 2 + rng.integers(0, 2, n), c - 1 + rng.integers(0, 2, n), h)
     assert (how == T.EXACT).mean() > 0.9 and ((rr == r) & (cc == c)).mean() > 0.9
-    assert (T.locate(np.zeros((300, 300)), r, c, h)[2] == 0).all()                  # another surface: not rated
+    rr, cc, how = T.locate(np.zeros((300, 300)), r, c, h)                            # another surface: the served place counts
+    assert (how == T.PLACED).all() and np.hypot(rr - r, cc - c).max() < 3
+
+
+def test_tile_overlap_every_tree_is_placed():
+    """Heights blended from two frames 1-2 px apart exist on no pixel; every apex still gets its crown."""
+    rng = np.random.default_rng(3); n = 400; nd = np.zeros((n, n), np.float32); yy, xx = np.mgrid[-4:5, -4:5]
+    g = np.array([(r, c) for r in range(20, 380, 11) for c in range(20, 380, 11)]) + rng.integers(-2, 3, (33 * 33, 2)); H = rng.uniform(8, 35, len(g))
+    for (r, c), h in zip(g, H):
+        v = nd[r - 4:r + 5, c - 4:c + 5]; np.maximum(v, h - 1.7 * np.hypot(yy, xx), out=v)
+    a = np.clip((g[:, 1] - 120) / 160, 0, 1)                                             # frame A -> blend -> frame B
+    blend = (1 - a) * nd[g[:, 0], g[:, 1]] + a * nd[g[:, 0] + 1, g[:, 1] + 1]
+    s = np.where(a[:, None] > .5, 1, 0); r0, c0 = g[:, 0] - s[:, 0], g[:, 1] - s[:, 0]
+    r, c, how = T.locate(nd, r0, c0, np.round(blend * 4) / 4)
+    assert set(how.tolist()) <= {T.EXACT, T.PLACED} and (how == T.PLACED).any()
+    assert (np.hypot(r - g[:, 0], c - g[:, 1]) <= 1.5).mean() > 0.97
 
 
 def test_store_and_combine():

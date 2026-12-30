@@ -148,14 +148,15 @@ def metrics(dtm: np.ndarray, rows, cols) -> tuple:
 SHIFT_MAX = 6                   # px, searched each way (ne_pos_fix moves 5 m)
 VOTERS = 25                     # nearest apices that vote on the patch shift
 VOTE_ALT = 0.7                  # share that backs a second frame at a patch border
+VOTE_SURE, VOTE_WEAK = 0.6, 0.4  # share that makes a frame sure / no better than chance
+LOOK, LOOK_DH = 4, 4.0           # px / m, second look where tiles of the product overlap
 TOL = 0.13                      # m: half a stored step
-EXACT, NEARBY = 1, 2
+EXACT, PLACED = 1, 3               # 2 / 0 = nearby / not found, written by the matcher before 30 Dec 2026
 
 
 def locate(ndsm: np.ndarray, r0, c0, h) -> tuple:
     """(rows, cols, how) of the apex pixels.  r0 / c0 = pixel right-below the served corner.
-    how: 1 = height reproduced, 2 = the closest height within 1 m on a pixel next to the voted
-    place, 0 = not found (the surface is another one -> not rated)."""
+    how: 1 = height reproduced, 3 = placed by the frame of its neighbours (:func:`_settle`)."""
     from scipy.spatial import cKDTree
     r0 = np.asarray(r0, np.int64); c0 = np.asarray(c0, np.int64); h = np.asarray(h, np.float64)
     n = r0.size; S = SHIFT_MAX; pad = S + 3
@@ -183,14 +184,36 @@ def locate(ndsm: np.ndarray, r0, c0, h) -> tuple:
     alt = np.where(hit[use], vote, -1.0); a2 = alt.argmax(0)
     swap = ~own & (alt[a2, np.arange(n)] >= VOTE_ALT)
     s = np.where(swap, use[a2], s); own |= swap
+    # mid-overlap no frame has a majority and a chance one can win: take the frame of the nearest sure apex
+    v = vote[np.searchsorted(use, s), np.arange(n)]; sure = own & (v >= VOTE_SURE); weak = ~own | (v < VOTE_WEAK)
+    if sure.any() and weak.any():
+        j = cKDTree(np.column_stack([r0, c0])[sure]).query(np.column_stack([r0, c0])[weak])[1]
+        s[weak] = s[sure][j]; own[weak] = hit[s[weak], np.flatnonzero(weak)]
     sr, sc = shifts[s, 0], shifts[s, 1]
     off = np.array([(i, j) for i in range(-2, 2) for j in range(-2, 2)])
     d = np.array([np.abs(P[rp + sr + i, cp + sc + j] - h) for i, j in off.tolist()])
     corner = np.array([i in (-1, 0) and j in (-1, 0) for i, j in off.tolist()])
     m = np.array([M[rp + sr + i, cp + sc + j] for i, j in off.tolist()])
     w = np.where(own, np.where((d <= TOL) & corner[:, None], m, -np.inf).argmax(0), d.argmin(0))
-    how = np.where(own, EXACT, np.where(d.min(0) <= 1.0, NEARBY, 0)).astype(np.uint8)
-    return r0 + sr + off[w, 0], c0 + sc + off[w, 1], how
+    r, c = r0 + sr + off[w, 0], c0 + sc + off[w, 1]
+    return _settle(P, pad, r, c, h, own)
+
+
+def _settle(P, pad: int, r, c, h, own) -> tuple:
+    """Second look at the apexes the voted frame does not explain.  They sit where processing tiles of the
+    product overlap: frames 1-2 px apart alternate there, and heights are feather-blended from two tiles, so
+    the exact height may exist on no pixel.  Within ``LOOK`` px of the voted place: the nearest crown top (3 x 3
+    maximum) with the exact height, else the crown top closest in height and distance, else the voted pixel."""
+    from scipy.ndimage import maximum_filter
+    how = np.where(own, EXACT, PLACED).astype(np.uint8); k = np.flatnonzero(~own)
+    if k.size:
+        W = LOOK; off = np.array([(i, j) for i in range(-W, W + 1) for j in range(-W, W + 1) if i * i + j * j <= W * W]); dist = np.hypot(*off.T)
+        a = (r[k] + pad)[:, None] + off[:, 0]; b = (c[k] + pad)[:, None] + off[:, 1]
+        a = a.clip(0, P.shape[0] - 1); b = b.clip(0, P.shape[1] - 1)
+        d = np.abs(P[a, b] - h[k][:, None]); top = (P >= maximum_filter(P, 3))[a, b]; ex = top & (d <= TOL)
+        cost = np.where(ex, dist, np.where(top & (d <= LOOK_DH), 100 + d + dist / 2, 1e9)); q = cost.argmin(1); best = cost[np.arange(k.size), q]
+        m = best < 1e9; r[k[m]] += off[q[m], 0]; c[k[m]] += off[q[m], 1]; how[k[best < 100]] = EXACT
+    return r, c, how
 
 
 def rate(dtm, dsm, left: float, top: float, x, y, h) -> dict:
@@ -353,12 +376,12 @@ class Rasters:
             self._drop(k)
 
 
-def _todo(kg: str, min_h: float, bbox=None, every: bool = False, full: bool = True, band=BAND) -> dict:
+def _todo(kg: str, min_h: float, bbox=None, every: bool = False, full: bool = True, band=BAND, redo: bool = False) -> dict:
     """What a run has to do for one KG, from local data only.  ``full`` = all apices (needed to locate)."""
     x, y, h, s90 = apices(kg, 0.0 if full else min_h)
     k = keys_of(x, y); old = load(kg, raw=True); have = np.zeros(k.size, bool)
     if old is not None and old['key'].size:
-        have = np.isin(k, old['key'])
+        have = np.isin(k, old['key'][np.isin(old['how'], (EXACT, PLACED))] if redo else old['key'])
     want = ~have & (h >= min_h)
     if not every:
         want &= (s90 >= band[0]) & (s90 < band[1])
@@ -382,10 +405,10 @@ def _kept(t: dict) -> dict:
     return {c: o[c][k] for c in ('key', *_METRICS)}
 
 
-def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = None, flags: bool = True, every: bool = False, band=BAND) -> dict:
+def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = None, flags: bool = True, every: bool = False, band=BAND, redo: bool = False) -> dict:
     """Measure the apices >= ``min_h`` in cells of slope ``band`` of one KG on the 1 m DTM and store the run."""
     t0 = time.time(); kg = str(kg).zfill(5)
-    t = _todo(kg, min_h, bbox, every, band=band); x, y, h = t['x'], t['y'], t['h']; t['all_keys'] = True
+    t = _todo(kg, min_h, bbox, every, band=band, redo=redo); x, y, h = t['x'], t['y'], t['h']; t['all_keys'] = True
     if not t['read'].size:
         return write(kg, t, _kept(t), {'min_h': float(min_h), 'windows': 0, 'mb': 0.0}, t0, flags)
     ql = np.full(x.size, NODATA, np.uint8); qr = ql.copy(); qs = ql.copy(); how = np.zeros(x.size, np.uint8); done = np.zeros(x.size, bool)
@@ -410,7 +433,8 @@ def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = 
     finally:
         if own:
             R.close()
-    o = _kept(t); new = dict(zip(('key', *_METRICS), (t['key'][done], ql[done], qr[done], qs[done], how[done])))
+    o = _kept(t); m = ~np.isin(o['key'], t['key'][done]); o = {c: v[m] for c, v in o.items()}      # measured again: the new one counts
+    new = dict(zip(('key', *_METRICS), (t['key'][done], ql[done], qr[done], qs[done], how[done])))
     return write(kg, t, {c: np.concatenate([o[c], new[c]]) for c in o},
                  {'min_h': float(min_h), 'windows': len(wins), 'mb': round(cost_mb([w[0] for w in wins]), 2)}, t0, flags)
 
@@ -419,7 +443,7 @@ def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = 
 
 COLS = ('kg', 'digest', 'metric', 'rule', 'dataset', 'min_h', 'n', 'n_medium', 'n_high', 'n_measured', 'n_open', 'h_max', 'h_max_ok',
         'windows', 'mb', 'seconds', 'ts', 'sig')       # n .. h_max_ok count the apices >= min_h
-_METRICS = ('loss', 'range4', 'slope15', 'how')        # how: 1 exact, 2 nearby, 0 = apex pixel not found -> stage 1 decides
+_METRICS = ('loss', 'range4', 'slope15', 'how')        # how: 1 exact, 3 placed; 2 / 0 = nearby / not found by the matcher before 30 Dec 2026 (``redo`` settles them)
 _SCHEMA = ('CREATE TABLE IF NOT EXISTS kg (kg TEXT PRIMARY KEY, digest TEXT, metric TEXT, rule TEXT, dataset TEXT, min_h REAL, n INT, '
            'n_medium INT, n_high INT, n_measured INT, n_open INT, h_max REAL, h_max_ok REAL, windows INT, mb REAL, seconds REAL, '
            'ts INT, sig TEXT, data BLOB)',

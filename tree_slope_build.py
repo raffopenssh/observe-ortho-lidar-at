@@ -95,7 +95,23 @@ def _codes() -> list:
 _W: dict = {}
 
 
-def _job(kg: str):
+def _legacy() -> list:
+    """KGs with an apex the first matcher did not find, or with three it only placed nearby."""
+    import tree_slope as ts
+    out = []; con = ts._conn()
+    for kg, b in con.execute('SELECT kg, data FROM kg WHERE length(data) > 0'):
+        h = ts.unpack(b)['how']
+        if (h == 0).any() or (h == 2).sum() >= 3:
+            out.append(kg)
+    con.close()
+    return sorted(out)
+
+
+def _redo(kg: str):
+    return _job(kg, True)
+
+
+def _job(kg: str, redo: bool = False):
     import time
     import tree_slope as ts
     if not _W:
@@ -108,22 +124,22 @@ def _job(kg: str):
         R.close()
     for a in range(3):
         try:
-            return kg, ts.rate_kg(kg, MIN_H, rasters=R, flags=False, band=ts.WIDE), None
+            return kg, ts.rate_kg(kg, MIN_H, rasters=R, flags=False, band=ts.WIDE, redo=redo), None
         except Exception as e:  # noqa: BLE001 — the KG stays open
             err = f'{type(e).__name__}: {e}'; log.warning('%s: %s', kg, err); R.close(); time.sleep(30 * (a + 1))
     return kg, None, err
 
 
-def run(workers: int = 2, kgs=None, max_n: int | None = None) -> dict:
+def run(workers: int = 2, kgs=None, max_n: int | None = None, redo: bool = False) -> dict:
     """Every KG once: apices >= 3 m in cells with slope_p90 >= 46 measured on the 1 m rasters.  Resumable."""
     import multiprocessing as mp
     import time
     import tree_slope as ts
     done = {r['kg'] for r in ts.runs() if r['min_h'] <= MIN_H and r['metric'] == ts.METRIC_ID}
-    al = kgs or _codes(); todo = [k for k in al if k not in done][:max_n]; t0 = time.time(); n = bad = row = 0; tot = {'n': 0, 'n_measured': 0, 'mb': 0.0}
+    al = kgs or (_legacy() if redo else _codes()); todo = [k for k in al if redo or k not in done][:max_n]; t0 = time.time(); n = bad = row = 0; tot = {'n': 0, 'n_measured': 0, 'mb': 0.0}
     ts._conn(True).close(); print(f'tree_slope_build: {len(al)} KGs, {len(todo)} to do', flush=True)
     with mp.get_context('spawn').Pool(workers, maxtasksperchild=25) as pool:
-        for kg, r, err in pool.imap_unordered(_job, todo, chunksize=4):      # neighbours share raster blocks
+        for kg, r, err in pool.imap_unordered(_redo if redo else _job, todo, chunksize=4):      # neighbours share raster blocks
             if err:
                 bad += 1; row += 1; print(f'{kg}: {err}', flush=True)
                 if row >= 6:                    # source down
@@ -145,4 +161,6 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0]); p.add_argument('--workers', type=int, default=2)
     p.add_argument('--kg', help='comma separated codes; default = all of Austria'); p.add_argument('--max', type=int); a = p.parse_args()
     logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(message)s'); r = run(a.workers, a.kg and a.kg.split(','), a.max); print(r)
+    if not (a.kg or a.max or r['failed']):          # what the first matcher left open
+        r = run(a.workers, redo=True); print('second look', r)
     raise SystemExit(1 if r['failed'] else 0)
