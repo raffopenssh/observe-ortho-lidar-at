@@ -4,8 +4,14 @@ A wire is a ridge 1-2 px wide, so it vanishes under a 5 x 5 m opening; a crown d
 opening = height of the ridge above what lies right beside it (no terrain model needed).  A pixel counts as wire when
   1. it lies in the corridor of a known line (OpenStreetMap power line / cableway: only WHERE to look) or in a substation,
   2. thin >= 2 m,
-  3. along the line, within +-12 m, at least 60 % of the metres have a thin pixel (+-1 px) of similar height (>= 60 %):
-     single trees fail this.
+  3. along the line, over 61 m, at least 60 % of the metres have a thin pixel (+-1 px) of similar height (>= 60 %):
+     single trees fail this, but rows of narrow spruce tops sometimes pass, therefore
+  4. each stretch (<= 100 m) has to prove itself against its own surroundings: the same test on parallel strips beside
+     the line, clear of every other known line, must give <= 5 % of the pixels.  In forest most stretches fail; there
+     nothing is hidden.  Rule #1 of ``ne_linear`` holds: rather a wire left in than a tree taken out.
+     Thin pixels may fill at most 25 % of the strip: in a dense thicket they fill 30 % and more, and any line through it
+     looks covered.
+  5. in a proven stretch gappy wires count too (50 %), if that wider test also stays clean beside the line.
 Built once on a VM (``--build``), no apices needed; the primary compares its apices with the mask (``ne_linear``), so
 moved and new trees are covered without another run.  Store: ``data/wire_mask.sqlite``, one row per 1024 m unit.
 
@@ -32,9 +38,13 @@ AERIAL = {'cable_car', 'gondola', 'chair_lift', 'mixed_lift', 'drag_lift', 't-ba
 SUB_MIN_M2 = 1000.0             # smaller substations are kiosks
 OPEN = 5                        # px
 THIN_MIN = 2.0                  # m
-ALONG, COVER, ALIKE = 25, 0.6, 0.6
+ALONG = 61                      # m
+STRICT, WIDE = (0.6, 0.6), (0.5, 0.5)     # (share of metres covered, similar height)
+BESIDE = (45, -45, 70, -70, 95, -95)      # m, side strips: the two nearest clear ones
+CLEAN, DENSE = 0.05, 1.0        # side pixels / own pixels at most; own pixels per metre at least
+FILL = 0.25                     # thin pixels / strip area at most
 LEVELS = tuple(1.2 * 1.25 ** i for i in range(18))        # m, steps of "similar height"
-MARGIN = 40                     # px around a unit: opening + run along the line
+MARGIN = 160                    # px around a unit: side strips + run along the line
 NEAR, SHARE = 2, 0.6            # apex rule: thin >= SHARE * h within NEAR px
 
 
@@ -50,7 +60,7 @@ def thin(d: np.ndarray) -> np.ndarray:
     return np.where(ok & (t < 200) & (t > 0), t, 0).astype(np.float32)
 
 
-def strip(th: np.ndarray, x0: float, y1: float, a, b, half: float) -> tuple:
+def strip(th: np.ndarray, x0: float, y1: float, a, b, half: float, rule: tuple = STRICT) -> tuple:
     """(row, col) of the wire pixels along the segment a -> b; ``th`` has its north-west corner at x0, y1."""
     from scipy.ndimage import maximum_filter1d, uniform_filter1d
     a, b = np.asarray(a, float), np.asarray(b, float); L = float(np.hypot(*(b - a)))
@@ -63,12 +73,40 @@ def strip(th: np.ndarray, x0: float, y1: float, a, b, half: float) -> tuple:
     if v.max(initial=0) < THIN_MIN:
         return np.zeros(0, int), np.zeros(0, int)
     side = maximum_filter1d(v, 3, axis=1); hit = np.zeros(v.shape, bool)
-    lev = np.searchsorted(LEVELS, ALIKE * v, 'right') - 1             # highest level <= ALIKE * own height
+    lev = np.searchsorted(LEVELS, rule[1] * v, 'right') - 1             # highest level <= rule[1] * own height
     for q in np.unique(lev[v >= THIN_MIN]).tolist():
         cov = uniform_filter1d((side >= LEVELS[max(q, 0)]).astype(np.float32), ALONG, axis=0, mode='constant')
-        hit |= (lev == q) & (cov >= COVER)
+        hit |= (lev == q) & (cov >= rule[0])
     hit &= ok & (v >= THIN_MIN)
     return r[hit], c[hit]
+
+
+def _apart(a, b, c, d) -> float:
+    """Smallest distance between two short segments (sampled, +-3 m)."""
+    f = np.linspace(0, 1, 21)[:, None]; p, q = a + (b - a) * f, c + (d - c) * f
+    return float(np.sqrt(((p[:, None] - q[None]) ** 2).sum(-1).min()))
+
+
+def proven(th: np.ndarray, x0: float, y1: float, a, b, c: str, lines: list) -> tuple:
+    """(row, col) of the wire pixels of one stretch, empty unless it stands out from its surroundings (rule 4, 5)."""
+    none = np.zeros(0, int), np.zeros(0, int); L = float(np.hypot(*(b - a)))
+    if L < 1:
+        return none
+    r, k = strip(th, x0, y1, a, b, HALF[c])
+    if r.size < DENSE * L or strip(th, x0, y1, a, b, HALF[c], (0, 1e-9))[0].size > FILL * (L + ALONG) * (2 * HALF[c] + 3):
+        return none
+    n = np.array([-(b - a)[1], (b - a)[0]]) / L; mid = (a + b) / 2; side = []
+    near = [(p, q, o) for p, q, o in lines if np.hypot(*((p + q) / 2 - mid)) < 260]
+    for off in BESIDE:
+        p, q = a + n * off, b + n * off
+        if all(_apart(p, q, u, v) > HALF[c] + HALF[o] for u, v, o in near):
+            side.append((p, q))
+            if len(side) == 2:
+                break
+    if not side or max(strip(th, x0, y1, p, q, HALF[c])[0].size for p, q in side) > CLEAN * r.size:
+        return none
+    w = strip(th, x0, y1, a, b, HALF[c], WIDE)
+    return w if max(strip(th, x0, y1, p, q, HALF[c], WIDE)[0].size for p, q in side) <= CLEAN * w[0].size else (r, k)
 
 
 def on_wire(get, x, y, h) -> np.ndarray:
@@ -123,7 +161,7 @@ def surface(R, box, seg, pol) -> np.ndarray:
     """DSM of the unit + margin, read only where a corridor runs (64 m steps; blocks stay in the RAM cache)."""
     S = 64; x0, y0, x1, y1 = box; n = (x1 - x0 + S - 1) // S; need = np.zeros((n, n), bool)
     for a, b, c in seg:
-        L = float(np.hypot(*(b - a))); g = HALF[c] + ALONG
+        L = float(np.hypot(*(b - a))); g = HALF[c] + 95 + 8
         for f in np.linspace(0, 1, int(L // 32) + 2):
             p = a + (b - a) * f; q = [int(v) for v in ((p[0] - g - x0) // S, (p[0] + g - x0) // S, (y1 - p[1] - g) // S, (y1 - p[1] + g) // S)]
             need[max(q[2], 0):max(q[3] + 1, 0), max(q[0], 0):max(q[1] + 1, 0)] = True
@@ -148,12 +186,13 @@ def surface(R, box, seg, pol) -> np.ndarray:
     return out
 
 
-def unit(R, i: int, j: int, seg, pol, keep: bool = False) -> tuple:
+def unit(R, i: int, j: int, seg, pol, others=()) -> tuple:
     """(u8 raster U x U: thin height in m, 0 = no wire; pixels per layer)."""
     box = (i * U - MARGIN, j * U - MARGIN, (i + 1) * U + MARGIN, (j + 1) * U + MARGIN)
     th = thin(surface(R, box, seg, pol)); m = np.zeros(th.shape, np.uint8); n = dict.fromkeys(LAYERS, 0)
+    lines = [*seg, *others]
     for a, b, c in seg:
-        r, k = strip(th, box[0], box[3], a, b, HALF[c]); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(th[r, k]), 1, 255)
+        r, k = proven(th, box[0], box[3], a, b, c, lines); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(th[r, k]), 1, 255)
     if pol:
         from rasterio.features import rasterize
         from rasterio.transform import from_origin

@@ -26,7 +26,8 @@ class Scene:
             for off in (-5, 0, 5):
                 n = np.where(yy == np.floor(Y0 + 500 + off + .1 * (xx - X0)), sag, n)
         for x, y, h, r in self.crowns:
-            n = np.maximum(n, h * np.clip(1 - np.hypot(xx - x, yy - y) / (2 * r), 0, 1) * (np.hypot(xx - x, yy - y) <= r))
+            c, w, e = int(x) - b[0], b[3] - 1 - int(y), int(r) + 1; s = np.s_[max(w - e, 0):max(w + e + 1, 0), max(c - e, 0):max(c + e + 1, 0)]
+            q = np.hypot(xx[s] - x, yy[s] - y); n[s] = np.maximum(n[s], h * np.clip(1 - q / (2 * r), 0, 1) * (q <= r))
         return (100 + .4 * xx - .4 * X0 + n).astype(np.float32)
 
 
@@ -47,6 +48,21 @@ def test_wires_yes_trees_no():
     assert W.on_wire(get(m), wx + 2, wy - 1, wh).mean() > .9                                   # position 1-2 m off (tile overlap)
     assert not W.on_wire(get(m), wx, wy, np.full(wx.size, 30.0)).any()                         # a tall tree standing in the line stays
     assert not W.on_wire(get(m), wx, wy + 40, wh).any()
+
+
+def test_a_wood_is_no_wire():
+    rng = np.random.default_rng(3); q = [(int(X0 + a), int(Y0 + b), float(h), 1.5) for a, b, h in zip(rng.integers(0, 1000, 9000), rng.integers(440, 680, 9000), rng.uniform(8, 14, 9000))]
+    m, n = W.unit(Scene(q, wires=False), I, J, SEG, []); assert n['line'] == 0, n            # narrow tops everywhere: also beside the line
+
+
+def test_a_thicket_beside_a_field_is_no_wire():
+    rng = np.random.default_rng(4); q = [(int(X0 + a), int(Y0 + 500 + .1 * a + b), float(h), 1.5) for a, b, h in zip(rng.integers(0, 1000, 9000), rng.integers(-20, 24, 9000), rng.uniform(4, 9, 9000))]
+    m, n = W.unit(Scene(q, wires=False), I, J, SEG, []); assert n['line'] == 0, n            # KG 01705: the side strips lie on the open field
+    old = W.FILL; W.FILL = 9
+    try:
+        assert W.unit(Scene(q, wires=False), I, J, SEG, [])[1]['line'] > 1000               # it is this limit that stops it
+    finally:
+        W.FILL = old
 
 
 def test_holes_and_outside():
