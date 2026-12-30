@@ -6,7 +6,8 @@ The primary never renders: a request is one primary-key read. Without the file, 
 | | |
 |---|---|
 | Tiles | `/tiles/hillshade-1m/{z}/{x}/{y}.avif`, 512 px, z 12-16 (z 16 = 0.81 m per pixel); Leaflet `tileSize: 512, zoomOffset: -1` |
-| Metadata | `/tiles/hillshade-1m.json` (TileJSON with build status) |
+| WebP | same path with `.webp`, converted from the stored tile on request (about 10 ms, similar size); for QGIS and browsers without AVIF. PNG would be about 15 times larger |
+| Metadata | `/tiles/hillshade-1m.json` (TileJSON with build status, `tiles_webp`, `qgis_uri`); tile URLs carry `?v=<version>`, new after every rebuild |
 | Light | azimuths 225, 270, 315, 360 at 45 deg, weighted by sin^2(aspect - azimuth); flat = 180 |
 | Alpha | tiles cut by the border or by missing DTM; elsewhere opaque grey. Lossy by a few levels at the edge |
 | Store | `data/hillshade_1m.sqlite` (`HILLSHADE_1M_DB`), tables `meta`, `unit`, `tile`; one transaction per z 12 unit |

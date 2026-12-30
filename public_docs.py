@@ -755,6 +755,9 @@ Tree height risk (rule {_ts.RULE_ID}). Three fields per tree on /api/v1/trees/bb
   Cells, bins and blocks: tree_h, tree_h_max and canopy_h_* keep every raw height. The class of all trees in a cell follows from the
   slope_p90 the row already carries; /api/v1/trees/slope-risk gives the thresholds and the measured trees >= 45 m that differ (lower ones: h_risk of /trees/bbox)
   (/api/v1/cells JSON has it as trees.h_risk, from cell_slope alone). Set a report (source auto-slope) right with POST /api/v1/flags.
+  Live check: these measurements cover all of Austria once /api/v1/trees/slope-risk has exceptions.min_height_m; border trees are in the
+  national figures once /api/v1/trees/stats has border_trees = true. h_risk is part of the /trees/bbox ETag, but a browser keeps an
+  answer up to a day: fetch with cache: 'no-cache' (304 when unchanged) or a new query parameter where the class must be current.
   Age is a different matter: a tree can be right for its flight year (als_year on each tree) and be gone today.
 Height mosaic (/api/v1/trees/mosaic): Height mosaic shows whether tall and short trees stand side by side or neighbours are
   equally tall. It describes the structure of a forest, not its age. It is computed from the detected trees, so it depends on
@@ -985,7 +988,11 @@ GET /api/v1/heightfield?bbox=…[&cell=25][&landcover=1]
     ≤ 250 000 cells per call. 404 + ready:false where no product ≥ 2.1 grid exists yet.
 GET /tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif
     1 m hillshade of Austria: 512 px AVIF tiles, z 12–16 (Leaflet: tileSize 512, zoomOffset -1), flat ground = 180, light from
-    four directions so that cliffs stay readable. 204 = no tile. Metadata and build status: GET /tiles/hillshade-1m.json
+    four directions so that cliffs stay readable. Transparent outside Austria (alpha), 204 = no tile there at all.
+    Same tiles as .webp (QGIS and other programs without AVIF): JSON fields tiles_webp and qgis_uri (ready-made QGIS XYZ source;
+    512 px tiles = tilePixelRatio=2, z 12-16).
+    Metadata: GET /tiles/hillshade-1m.json; use it when status.ready and status.complete are true. Take the URL from its `tiles`:
+    it ends in ?v=<status.version>, which changes with every rebuild (tiles stay 7 days in a browser).
 GET /tiles/hillshade/{{z}}/{{x}}/{{y}}.png  ·  GET /tiles/slope/{{z}}/{{x}}/{{y}}.png
     256 px XYZ tiles, hillshade z 7–17, slope z 10–17, rendered from the 25 m DTM grid (X-Resolution-M: 25).
     204 = no data in this tile. Cache-Control 1 year, immutable, strong ETag (send

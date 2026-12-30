@@ -17,6 +17,7 @@ SERVE (primary): copy the file to ``data/hillshade_1m.sqlite``.  The route reads
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import io
 import json
@@ -26,6 +27,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 from flask import Blueprint, Response, jsonify, request
@@ -237,7 +239,8 @@ def status() -> dict:
         return {'ready': False}
     m = dict(c.execute('SELECT k, v FROM meta')); n, t, b, ts = c.execute('SELECT count(*), sum(tiles), sum(bytes), max(ts) FROM unit').fetchone(); c.close()
     want = int(m.get('units') or 0)
-    return {'ready': bool(n), 'algo': m.get('algo'), 'dataset': m.get('dataset'), 'units': n, 'units_total': want, 'complete': n >= want > 0,
+    v = hashlib.blake2b(repr((m.get('algo'), m.get('dataset'), n, t, b, ts)).encode(), digest_size=5).hexdigest()     # changes with every rebuilt unit
+    return {'ready': bool(n), 'version': v, 'algo': m.get('algo'), 'dataset': m.get('dataset'), 'units': n, 'units_total': want, 'complete': n >= want > 0,
             'tiles': t or 0, 'mb': round((b or 0) / 1e6, 1), 'file_mb': round(db_path().stat().st_size / 1e6, 1), 'built_at': ts}
 
 
@@ -266,8 +269,17 @@ def get(z: int, x: int, y: int) -> bytes | None:
     return r[0] if r else None
 
 
-@bp.route('/tiles/hillshade-1m/<int:z>/<int:x>/<int:y>.avif')
-def tile(z, x, y):
+@functools.lru_cache(256)
+def webp(b: bytes) -> bytes:
+    """The stored tile as WebP for programs without AVIF (QGIS): same picture, about 10 ms, about the same size."""
+    from PIL import Image
+    im = Image.open(io.BytesIO(b)); o = io.BytesIO()
+    im.convert('RGBA' if 'A' in im.mode else 'RGB').save(o, 'WEBP', quality=75, method=2)
+    return o.getvalue()
+
+
+@bp.route('/tiles/hillshade-1m/<int:z>/<int:x>/<int:y>.<any(avif, webp):ext>')
+def tile(z, x, y, ext='avif'):
     if not (ZU <= z <= Z and x < 2 ** z and y < 2 ** z):
         return jsonify({'error': f'z must be {ZU}..{Z}, x and y inside the tile grid (512 px tiles)'}), 400
     try:
@@ -278,10 +290,10 @@ def tile(z, x, y):
     h = {'Access-Control-Allow-Origin': '*', 'X-Resolution-M': '1', 'Cache-Control': 'public, max-age=604800' if b else 'public, max-age=3600'}
     if b is None:
         return Response(status=204, headers=h)
-    h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + '"'
+    h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('-w' if ext == 'webp' else '') + '"'
     if request.headers.get('If-None-Match') == h['ETag']:
         return Response(status=304, headers=h)
-    return Response(b, mimetype='image/avif', headers=h)
+    return Response(webp(b) if ext == 'webp' else b, mimetype=f'image/{ext}', headers=h)
 
 
 @bp.route('/tiles/hillshade-1m.json')
@@ -289,12 +301,16 @@ def tilejson():
     base = request.url_root.rstrip('/')
     if request.headers.get('X-Forwarded-Proto') == 'https' and base.startswith('http://'):
         base = 'https://' + base[7:]
+    s = status(); q = f"?v={s['version']}" if s.get('version') else ''         # tiles live 7 days in browsers: a rebuild gets new URLs
     r = jsonify({'tilejson': '3.0.0', 'name': 'srtm-lidar-at hillshade 1 m', 'scheme': 'xyz', 'format': 'avif', 'tileSize': T,
-                 'tiles': [f'{base}/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif'], 'minzoom': ZU, 'maxzoom': Z, 'bounds': list(BOUNDS),
+                 'tiles': [f'{base}/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif{q}'], 'minzoom': ZU, 'maxzoom': Z,
+                 'tiles_webp': [f'{base}/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.webp{q}'],
+                 'qgis_uri': 'type=xyz&url=' + quote(f'{base}/tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.webp{q}', safe=':/{}') + f'&zmin={ZU}&zmax={Z}&tilePixelRatio=2',
+                 'bounds': list(BOUNDS),
                  'native_resolution_m': 1, 'leaflet': {'tileSize': T, 'zoomOffset': -1},
                  'encoding': {'flat': 180, 'light': 'azimuths 225, 270, 315, 360, altitude 45, weighted by sin^2(aspect - azimuth)'},
                  'alpha': 'transparent outside Austria and where the terrain model has no data; empty tiles answer 204',
-                 'attribution': 'BEV ALS DTM (CC BY 4.0, bearbeitet); Staatsgrenze © OpenStreetMap contributors (ODbL)', 'status': status()})
+                 'attribution': 'BEV ALS DTM (CC BY 4.0, bearbeitet); Staatsgrenze © OpenStreetMap contributors (ODbL)', 'status': s})
     r.headers['Cache-Control'] = 'public, max-age=300'; r.headers['Access-Control-Allow-Origin'] = '*'
     return r
 

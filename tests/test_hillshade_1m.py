@@ -54,7 +54,11 @@ def test_unit_store_http():
     assert Image.open(io.BytesIO(a.data)).size == (512, 512)
     assert q.get('/tiles/hillshade-1m/12/%d/%d.avif' % U, headers={'If-None-Match': a.headers['ETag']}).status_code == 304
     assert q.get('/tiles/hillshade-1m/12/1/1.avif').status_code == 204 and q.get('/tiles/hillshade-1m/17/1/1.avif').status_code == 400
-    j = q.get('/tiles/hillshade-1m.json').get_json(); assert j['status']['complete'] and j['maxzoom'] == 16
+    a, w = (q.get('/tiles/hillshade-1m/12/%d/%d.%s' % (*U, e)) for e in ('avif', 'webp')); A, B = (np.asarray(Image.open(io.BytesIO(r_.data)).convert('LA')).astype(int) for r_ in (a, w))
+    assert w.mimetype == 'image/webp' and a.headers['ETag'] != w.headers['ETag'] and abs(A - B).mean() < 2 and B.shape[:2] == (512, 512)
+    assert q.get('/tiles/hillshade-1m/12/%d/%d.webp' % U, headers={'If-None-Match': w.headers['ETag']}).status_code == 304 and q.get('/tiles/hillshade-1m/12/%d/%d.png' % U).status_code == 404
+    j = q.get('/tiles/hillshade-1m.json').get_json(); v = j['status']['version']; assert j['tiles'][0].endswith('.avif?v=' + v) and '.webp%3Fv%3D' + v in j['qgis_uri']
+    assert j['status']['complete'] and j['maxzoom'] == 16
     p = os.environ['HILLSHADE_1M_DB']; os.rename(p, p + 'x')
     try:                                        # before the file is copied over
         assert q.get('/tiles/hillshade-1m/12/%d/%d.avif' % U).status_code == 204 and not q.get('/tiles/hillshade-1m.json').get_json()['status']['ready']
