@@ -112,7 +112,7 @@ def main():
         k2 = np.sort(nl.apex_keys(np.arange(4710000, 4710030), np.full(30, 2700500)))
         with c:
             for cell, k in ((cells[0], k1), (cells[1], k2)):
-                c.execute('INSERT INTO run VALUES (?,?,0,0,0,0,0,0,0,0,0,0,0,0,?)', ('77214', cell, k.tobytes()))
+                c.execute('INSERT INTO run VALUES (?,?,0,0,0,0,0,0,0,0,0,0,0,0,?,\'chain\')', ('77214', cell, k.tobytes()))
             c.execute("INSERT INTO kg VALUES ('77214','d',1,1,80,2,1,123)")
         nl._snap.update(t=0.0, stamp=None)
         hk = nl.hidden_keys(['77214', '00001'])

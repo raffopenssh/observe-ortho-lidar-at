@@ -443,7 +443,7 @@ def rate_kg(kg: str, min_h: float = MIN_H, bbox=None, rasters: Rasters | None = 
 
 # === SECTION: store (data/tree_slope.sqlite) ===
 
-COLS = ('kg', 'digest', 'metric', 'rule', 'dataset', 'min_h', 'n', 'n_medium', 'n_high', 'n_measured', 'n_open', 'h_max', 'h_max_ok',
+COLS = ('kg', 'digest', 'metric', 'rule', 'dataset', 'min_h', 'n', 'n_medium', 'n_high', 'n_measured', 'n_open', 'n_placed', 'h_max', 'h_max_ok',
         'windows', 'mb', 'seconds', 'ts', 'sig')       # n .. h_max_ok count the apices >= min_h
 _METRICS = ('loss', 'range4', 'slope15', 'how')        # how: 1 exact, 3 placed; 2 / 0 = nearby / not found by the matcher before 30 Dec 2026 (``redo`` settles them)
 _SCHEMA = ('CREATE TABLE IF NOT EXISTS kg (kg TEXT PRIMARY KEY, digest TEXT, metric TEXT, rule TEXT, dataset TEXT, min_h REAL, n INT, '
@@ -467,7 +467,15 @@ def _conn(write_: bool = False, path=None):
     c.execute('PRAGMA journal_mode=WAL')
     for q in _SCHEMA:
         c.execute(q)
+    if 'n_placed' not in _cols(c):                      # stores before 30 Dec 2026
+        c.execute('ALTER TABLE kg ADD COLUMN n_placed INT')
     return c
+
+
+def _cols(c) -> list:
+    """The run-record columns this store has (a peer's or an older one can lack the last ones)."""
+    have = {r[1] for r in c.execute('PRAGMA table_info(kg)')}
+    return [k for k in COLS if k in have]
 
 
 def keys_of(x, y) -> np.ndarray:
@@ -546,7 +554,7 @@ def write(kg: str, t: dict, m: dict, info: dict, t0: float, flags: bool = True) 
     k = np.isin(keys_of(x, y), key); lo, hi = _band(info['min_h']); band = (s90 >= lo) & (s90 < hi)
     row = {'kg': kg, 'digest': _digest(kg), 'metric': METRIC_ID, 'rule': RULE_ID, 'dataset': str(tile_index.DEFAULT_DATASET),
            'n': int(h.size), 'n_medium': int((risk == MEDIUM).sum()), 'n_high': int((risk == HIGH).sum()), 'n_measured': int(k.sum()),
-           'n_open': int((band & ~k).sum()), 'h_max': float(h.max()) if h.size else None, 'h_max_ok': float(ok.max()) if ok.size else None,
+           'n_open': int((band & ~k).sum()), 'n_placed': int((m['how'] == PLACED).sum()), 'h_max': float(h.max()) if h.size else None, 'h_max_ok': float(ok.max()) if ok.size else None,
            'ts': int(time.time()), 'sig': hashlib.sha1(blob).hexdigest()[:12], 'seconds': round(time.time() - t0, 1), **info}
     # measured apices whose class differs from the cell's: what a consumer of the bins cannot derive itself
     j = np.flatnonzero((r['src'] == 1) & (risk != terrain_class(s90)) & (h >= EXC_MIN_H)); exc = []
@@ -800,8 +808,8 @@ def runs() -> list:
     """The run records, one dict per KG (QC ledger, --status)."""
     if not _db_path().exists():
         return []
-    c = _conn()
-    out = [dict(zip(COLS, r)) for r in c.execute(f'SELECT {",".join(COLS)} FROM kg ORDER BY kg')]
+    c = _conn(); q = _cols(c)
+    out = [dict(dict.fromkeys(COLS), **dict(zip(q, r))) for r in c.execute(f'SELECT {",".join(q)} FROM kg ORDER BY kg')]
     c.close()
     return out
 

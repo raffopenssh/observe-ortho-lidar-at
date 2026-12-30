@@ -57,7 +57,7 @@ HERE = Path(__file__).resolve().parent
 DATA = HERE / 'data'
 DB_PATH = Path(os.environ.get('QC_LEDGER_DB', str(DATA / 'qc_ledger.sqlite')))
 SUMMARY_PATH = Path(os.environ.get('QC_LEDGER_SUMMARY', str(DATA / 'qc_ledger.json')))
-VERSION = 3
+VERSION = 4
 SIDECAR_COMMIT_DATE = '2026-05-29'      # dd08d74 (2026-05-28): raster sidecars; v1 GPKGs before it re-read every tile
 ALIGN_COMMIT = 'eead178'                # _align_tdata_to_tile: no new shifted rasters
 
@@ -74,8 +74,9 @@ FAULTS = {
     'grid25_mixed':    ('grid25_registration', False, 'grid25 shifted in some tiles only'),
     'label_mix':       ('label_mix', False, 'restored tile kept the label ids of the first run'),
     'layer_gap':       ('product_repair', False, 'cache-fillable layer missing (-partial)'),
-    'linear_noise':    ('ne_linear', False, 'straight chains of noise apices'),
+    'linear_noise':    ('ne_linear', False, 'noise apices on overhead wires: straight chains, wire pixels of the 1 m surface'),
     'height_slope':    ('tree_slope', False, 'apex heights that contain rock: DTM under the apex is the cliff foot'),
+    'tile_blend':      ('tree_slope', False, 'processing tiles stitched 1-2 px apart: heights blended from two tiles in the overlap; the 1 m measurement places each tree'),
     'dsm_void':        ('dsm_void', False, 'BEV DSM == DTM on sloping ground: no canopy, no trees (upstream; water excluded)'),
     'regenerated':     ('qc_generation', False, 'new product generation ingested: fixes of the old one retired, new quality documented'),
 }
@@ -204,7 +205,9 @@ class Sources:
             c = self._ro('linear')
             if c is None:
                 return []
-            r = [dict(x) for x in c.execute('SELECT kg, n_apex, n_flag, n_runs, ts FROM kg WHERE n_runs > 0')]
+            has = 'src' in {x[1] for x in c.execute('PRAGMA table_info(run)')}
+            w = dict(tuple(x) for x in c.execute("SELECT kg, sum(n) FROM run WHERE src='wire' GROUP BY kg")) if has else {}
+            r = [dict(x, on_wire=w.get(x['kg'], 0)) for x in c.execute('SELECT kg, n_apex, n_flag, n_runs, ts FROM kg WHERE n_runs > 0')]
             c.close()
             return r
         except Exception:  # noqa: BLE001
@@ -215,7 +218,7 @@ class Sources:
             c = self._ro('slope')
             if c is None:
                 return []
-            r = [dict(x) for x in c.execute('SELECT kg, rule, metric, dataset, min_h, n, n_medium, n_high, n_measured, n_open, h_max, h_max_ok, mb, ts FROM kg')]
+            r = [dict(x) for x in c.execute('SELECT ' + ', '.join(k for k in (y[1] for y in c.execute('PRAGMA table_info(kg)').fetchall()) if k != 'data') + ' FROM kg')]
             c.close()
             return r
         except Exception:  # noqa: BLE001
@@ -681,7 +684,7 @@ def collect(src: Sources) -> dict:
     inputs['ne_linear'] = {'kgs': len(ln)}
     for r in ln:
         add(str(r['kg']).zfill(5), -1, 'linear_noise', 'runs', 'handled', 'hidden',
-            {'runs': r['n_runs'], 'apices_hidden': r['n_flag'], 'apices': r['n_apex']})
+            {'runs': r['n_runs'], 'apices_hidden': r['n_flag'], 'on_wire': r.get('on_wire', 0), 'apices': r['n_apex']})
     # tree_slope (KG-keyed): high = heights marked and kept out of max / bands; clear = nothing high
     sl = src.slope() if hasattr(src, 'slope') else []
     inputs['tree_slope'] = {'kgs': len(sl)}
@@ -689,6 +692,9 @@ def collect(src: Sources) -> dict:
         add(str(r['kg']).zfill(5), -1, 'height_slope', 'high' if r['n_high'] else 'ok',
             'handled' if r['n_high'] else 'clear', 'marked' if r['n_high'] else 'none',
             {k: r[k] for k in ('rule', 'metric', 'dataset', 'min_h', 'n', 'n_medium', 'n_high', 'n_measured', 'n_open', 'h_max', 'h_max_ok', 'ts') if r.get(k) is not None})
+        if (r.get('n_placed') or 0) >= 20:       # old production fault: no rerun needed for the trees, listed for the next one
+            add(str(r['kg']).zfill(5), -1, 'tile_blend', 'blended', 'handled', 'placed',
+                {'n_placed': r['n_placed'], 'n_measured': r['n_measured'], 'share': round(r['n_placed'] / max(r['n_measured'], 1), 3)})
     # 5 ── dsm_void (KG-keyed): the source has no surface model there — open until BEV heals it
     #      (dsm_void rereads only on a new ALS generation and enrols the products itself), then 'healed' = on the reprocess list
     dv = src.dsm_void() if hasattr(src, 'dsm_void') else []

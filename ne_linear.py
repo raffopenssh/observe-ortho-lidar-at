@@ -14,6 +14,9 @@ the apex columns alone (x / y in EPSG:3035 metres, height, crown area):
 Precision first: a missed chain is fine, a row of real trees must never
 pass (``accept``).  Gates were tuned on hand-checked chains.
 
+Second source, since 2026-12-30: ``wire_mask`` (pixels of overhead wires in the 1 m surface along known lines).  It
+sees what the chain rule must skip: parallel conductors, lines beside trees, substations.  ``src`` of a run says which.
+
 Steps (``detect``, one KG at a time, no raster read)
 1. candidates = apices with a small crown for their height;
 2. direction vote: per candidate, the candidates 9-40 m away are binned by
@@ -359,6 +362,8 @@ def _conn(write: bool = False):
     c.execute('CREATE TABLE IF NOT EXISTS run (kg TEXT, cell INTEGER, x0 INTEGER, y0 INTEGER, x1 INTEGER, y1 INTEGER,'
               ' n INTEGER, len_m REAL, h_med REAL, sags INTEGER, sag_m REAL, chord REAL, crown_med REAL,'
               ' lat_rms REAL, keys BLOB)')
+    if 'src' not in {r[1] for r in c.execute('PRAGMA table_info(run)')}:
+        c.execute("ALTER TABLE run ADD COLUMN src TEXT DEFAULT 'chain'")
     c.execute('CREATE INDEX IF NOT EXISTS run_kg ON run(kg)')
     c.execute('CREATE INDEX IF NOT EXISTS run_cell ON run(cell)')
     return c
@@ -402,9 +407,29 @@ def load_kg(kg: str) -> dict | None:
 
 def _dig(kg, digest):
     """File digest + position-fix tag: a KG whose apices were moved at read
-    time (ne_pos_fix) is recomputed like a re-ingested one."""
+    time (ne_pos_fix) is recomputed like a re-ingested one, and every KG when another wire mask is installed."""
     import ne_pos_fix
-    return (digest or '') + ne_pos_fix.tag(kg) if digest else digest
+    import wire_mask
+    return (digest or '') + ne_pos_fix.tag(kg) + wire_mask.tag() if digest else digest
+
+
+def wire_runs(d: dict, taken: np.ndarray) -> tuple:
+    """Apices on wire pixels (``wire_mask``) that no chain holds, as runs of one res-9 hexagon each: small enough to
+    overrule one by one.  -> (bool mask, runs)."""
+    import cells_national as cn
+    import wire_mask
+    out = np.zeros(d['x'].size, bool); get = wire_mask.reader()
+    if get is None or not out.size:
+        return out, []
+    out = wire_mask.on_wire(get, d['x'], d['y'], d['h']) & ~taken; j = np.flatnonzero(out); runs = []
+    if j.size:
+        p = cn.parent_ids(d['cell'][j], 9); o = np.lexsort((d['y'][j], d['x'][j], p)); j, p = j[o], p[o]
+        for idx in np.split(j, np.flatnonzero(np.diff(p)) + 1):
+            x, y = d['x'][idx], d['y'][idx]
+            runs.append({'x0': x.min(), 'y0': y.min(), 'x1': x.max(), 'y1': y.max(), 'n': int(idx.size), 'len_m': round(float(np.hypot(np.ptp(x), np.ptp(y))), 1),
+                         'h_med': float(np.median(d['h'][idx])), 'sags': 0, 'sag_m': 0.0, 'res_m': 0.0, 'crown_med': float(np.median(d['cr'][idx])),
+                         'lat_rms': 0.0, 'idx': idx, 'src': 'wire'})
+    return out, runs
 
 
 def process_kg(kg: str, conn=None, force: bool = False, flags: bool = True) -> dict | None:
@@ -423,6 +448,7 @@ def process_kg(kg: str, conn=None, force: bool = False, flags: bool = True) -> d
     if d is None:
         return None
     m, runs = detect(d['x'], d['y'], d['h'], d['cr'])
+    w, more = wire_runs(d, m); m = m | w; runs = runs + more
     # runs other KG files already hold in the overlap: share their report (one flag per physical run)
     other = []
     if runs and d['x'].size:
@@ -440,7 +466,7 @@ def process_kg(kg: str, conn=None, force: bool = False, flags: bool = True) -> d
                 cell = ocell
                 break
         rows.append((kg, cell, round(r['x0']), round(r['y0']), round(r['x1']), round(r['y1']), r['n'], r['len_m'],
-                     r['h_med'], r['sags'], r['sag_m'], r['res_m'], r['crown_med'], r['lat_rms'], keys.tobytes()))
+                     r['h_med'], r['sags'], r['sag_m'], r['res_m'], r['crown_med'], r['lat_rms'], keys.tobytes(), r.get('src', 'chain')))
         items.setdefault(cell, {'cell': cell, 'x': int(d['x'][mid]), 'y': int(d['y'][mid]), 'n': int(r['n']),
                                 'len_m': int(round(r['len_m'])), 'h_m': float(d['h'][mid])})
     import zlib
@@ -454,7 +480,7 @@ def process_kg(kg: str, conn=None, force: bool = False, flags: bool = True) -> d
     with c:
         if not same:
             c.execute('DELETE FROM run WHERE kg=?', (kg,))
-            c.executemany('INSERT INTO run VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+            c.executemany('INSERT INTO run (kg, cell, x0, y0, x1, y1, n, len_m, h_med, sags, sag_m, chord, crown_med, lat_rms, keys, src) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
         c.execute('INSERT OR REPLACE INTO kg VALUES (?,?,?,?,?,?,?,?)',
                   (kg, d['digest'], VERSION, int(d['x'].size), int(m.sum()), len(runs),
                    prev[1] if same else int(time.time()), sig))
@@ -633,11 +659,12 @@ def status() -> dict:
     try:
         a = c.execute('SELECT COUNT(*), SUM(n_runs > 0), SUM(n_apex), SUM(n_flag), SUM(n_runs), MAX(ts) FROM kg '
                       'WHERE ver=?', (VERSION,)).fetchone()
-        km = c.execute('SELECT SUM(len_m) FROM run').fetchone()[0] or 0
+        km = c.execute("SELECT SUM(len_m) FROM run WHERE src='chain'").fetchone()[0] or 0
+        by = dict(c.execute('SELECT src, SUM(n) FROM run GROUP BY src'))
     finally:
         c.close()
     return {'ver': VERSION, 'kgs': a[0], 'kgs_with_runs': a[1] or 0, 'apices': a[2] or 0, 'hidden': a[3] or 0,
-            'runs': a[4] or 0, 'km': round(km / 1000, 1), 'last': a[5], 'db_bytes': _db_path().stat().st_size}
+            'runs': a[4] or 0, 'by_source': by, 'km': round(km / 1000, 1), 'last': a[5], 'db_bytes': _db_path().stat().st_size}
 
 
 def backfill(budget_s: float = 3000.0, flags: bool = True, quiet: bool = False) -> dict:
