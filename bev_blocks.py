@@ -153,11 +153,12 @@ class Blocks:
                     if ahead:
                         self.unread += u.size
                     u.f = self.pool.submit(self._load, s, r * w + a, m); u.f.add_done_callback(self._landed)
-            if self.size > self.cap:                    # oldest first; what was ordered ahead and not read yet stays
+            if self.size > self.cap:                    # oldest first; what was ordered ahead and not read yet stays, and so does what this call needs
+                here = {id(self.at[layer, t, r, c]) for (layer, t, r), (_, cs) in need.items() for c in cs}
                 for i, u in list(self.runs.items()):
                     if self.size <= self.cap:
                         break
-                    if u.seen and u.f.done():
+                    if u.seen and u.f.done() and i not in here:
                         self._forget(i, u)
 
     def _forget(self, i, u) -> None:
@@ -187,7 +188,7 @@ class Blocks:
             with self.lock:
                 if not self.todo or self.flying >= self.busy or self.unread > self.cap // 2:
                     return
-                q = [self.todo.popleft() for _ in range(min(4, len(self.todo)))]
+                q = [self.todo.popleft() for _ in range(min(8, len(self.todo)))]
             try:
                 self.want(q, True)              # outside the lock: it may have to load the index of a sheet
             except (OSError, ValueError):       # the reader meets the same error
