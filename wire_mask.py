@@ -26,6 +26,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -160,6 +161,7 @@ def pieces(path) -> dict:
 
 
 S = 64                          # m, read step
+_CPU = threading.Lock()         # one unit computes, the others download: threads cost little memory
 
 
 class Surface:
@@ -180,6 +182,7 @@ class Surface:
         need &= ~self.have
         if not need.any():
             return
+        jobs = []
         for r in range(n):
             c = 0
             while c < n:
@@ -187,15 +190,21 @@ class Surface:
                     e = c
                     while e < n and need[r, e]:
                         e += 1
-                    w = (x0 + c * S, max(y1 - (r + 1) * S, self.box[1]), min(x0 + e * S, self.box[2]), y1 - r * S)
-                    try:
-                        self.d[r * S:r * S + w[3] - w[1], c * S:c * S + w[2] - w[0]] = self.R.read('DSM', w)
-                    except ValueError:                  # no sheet there: outside Austria
-                        pass
-                    c = e
+                    jobs.append((r, c, (x0 + c * S, max(y1 - (r + 1) * S, self.box[1]), min(x0 + e * S, self.box[2]), y1 - r * S))); c = e
                 else:
                     c += 1
-        self.have |= need; e = 2 * BODY; h, w = self.d.shape                   # what an opening can see
+        if hasattr(self.R, 'want'):                     # bev_blocks: send for all of it at once
+            self.R.want([('DSM', w) for _, _, w in jobs])
+        for r, c, w in jobs:
+            try:
+                self.d[r * S:r * S + w[3] - w[1], c * S:c * S + w[2] - w[0]] = self.R.read('DSM', w)
+            except ValueError:                          # no sheet there: outside Austria
+                pass
+        with _CPU:
+            self._thin(need)
+
+    def _thin(self, need) -> None:
+        n = self.n; self.have |= need; e = 2 * BODY; h, w = self.d.shape                   # what an opening can see
         t = need.copy(); t[1:] |= need[:-1]; t[:-1] |= need[1:]; u = t.copy(); t[:, 1:] |= u[:, :-1]; t[:, :-1] |= u[:, 1:]; t &= self.have
         for r in range(0, n, 4):
             for c in range(0, n, 4):
@@ -212,12 +221,15 @@ def unit(R, i: int, j: int, seg, others=()) -> tuple:
     box = (i * U - MARGIN, j * U - MARGIN, (i + 1) * U + MARGIN, (j + 1) * U + MARGIN); m = np.zeros((U + 2 * MARGIN,) * 2, np.uint8)
     s = Surface(R, box); n = dict.fromkeys(LAYERS, 0); lines = [*seg, *others]; X, Y = box[0], box[3]
     s.add([(a, b) for a, b, _ in seg], [max(HALF[c] + 2, ALONG // 2 + 1) + 2 * BODY for _, _, c in seg])
-    good = [(a, b, c) for a, b, c in seg if wirelike(s.th, s.raw, X, Y, a, b, c)]
+    with _CPU:
+        good = [(a, b, c) for a, b, c in seg if wirelike(s.th, s.raw, X, Y, a, b, c)]
     if good:
         side = [(p, q, c) for a, b, c in good for p, q in beside(a, b, c, lines)]
         s.add([(p, q) for p, q, _ in side], [max(HALF[c] + 2, ALONG // 2 + 1) + 2 * BODY for _, _, c in side])
     for a, b, c in good:
-        r, k = proven(s.th, X, Y, a, b, c, lines, s.raw); n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(s.th[r, k]), 1, 255)
+        with _CPU:
+            r, k = proven(s.th, X, Y, a, b, c, lines, s.raw)
+        n[c] += int((m[r, k] == 0).sum()); m[r, k] = np.clip(np.round(s.th[r, k]), 1, 255)
     return m[MARGIN:-MARGIN, MARGIN:-MARGIN], n
 
 
@@ -289,31 +301,26 @@ def status() -> dict:
     return {'ready': True, **m, 'units': n, 'complete': n >= int(m.get('units_total', 1 << 60)), 'pixels': px or 0, 'mb': round((by or 0) / 1e6, 1)}
 
 
-THREADS = 8                     # per process: most of the time is waiting for the network
+THREADS = int(os.environ.get('WIRE_THREADS') or 8)         # per process: most of the time is waiting for the network
 _W = None
 
 
 def _one(a):
-    import tree_slope
     k, seg = a
-    if not hasattr(_W, 'R'):
-        _W.R = tree_slope.Rasters()
-    if len(_W.R.ds) > 4:
-        _W.R.close()
     try:
-        m, n = unit(_W.R, *k, seg)
+        m, n = unit(_W, *k, seg)
         return k, int((m > 0).sum()), n, pack(m), None
     except Exception as e:  # noqa: BLE001 — stays open, the next run takes it
         return k, 0, {}, b'', f'{type(e).__name__}: {e}'
 
 
 def _work(chunk):
-    """Neighbouring units side by side in threads (GDAL and scipy release the GIL), one set of handles per thread."""
+    """Neighbouring units side by side in threads (GDAL and scipy release the GIL), one block cache for all."""
     global _W, _POOL
     if _W is None:
-        import threading
         from concurrent.futures import ThreadPoolExecutor
-        os.environ.setdefault('GDAL_CACHEMAX', '192'); _W = threading.local(); _POOL = ThreadPoolExecutor(THREADS)
+        import bev_blocks
+        _POOL = ThreadPoolExecutor(THREADS); _W = bev_blocks.Blocks(threads=int(os.environ.get('WIRE_LOADS') or 12), cache_mb=200)
     return list(_POOL.map(_one, chunk))
 
 
