@@ -40,7 +40,7 @@ COLOURS = ('#dee2d6', '#acca96', '#eede84', '#eea64e', '#d0583c', '#80305c')
 R_MEAN, R_VAR = 9, 36           # m, radii of the mean and of the RMS
 GAIN, FLOOR = 40, 0.10          # grey per s; m (0.05 shows plough lines in the plains, 0.20 loses fine tracks)
 MARGIN = R_MEAN + R_VAR + 3     # m
-Q_TRACES, SPEED = 45, 9         # AVIF; speed 9: 14 ms per tile at 10.6 KB, speed 6: 77 ms at 8.8 KB (40 tiles, 30 Dec 2026)
+Q_TRACES = 30                   # WebP; mean error 2.3 greys in the Marchfeld, 3.4 in hills and rock (30 Dec 2026)
 SEA = 100_000                   # terrain-RGB of 0 m, under transparent pixels
 SRC_HEIGHT = 'DTM/2'            # 4 m overviews
 MIN_FREE = 8e9                  # bytes of disk: below it a build stops (and goes on at the next start)
@@ -52,7 +52,7 @@ SETS = {
     'slope-1m': {'algo': 'sl-1', 'z': (12, 16), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'slope 1 m',
                  'extra': {'native_resolution_m': 1, 'classes': [{'from': a, 'to': b, 'colour': c} for a, b, c in zip((0, *LIMITS), (*LIMITS, None), COLOURS)],
                            'method': 'Horn 3x3 on the 1 m DTM, degrees; lower zooms: mean of the degrees, then classified'}},
-    'traces-1m': {'algo': 'tr-1', 'z': (12, 16), 'ext': 'avif', 'tiles': 'avif', 'qgis': 'webp', 'title': 'terrain traces 1 m',
+    'traces-1m': {'algo': 'tr-1', 'z': (12, 16), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'terrain traces 1 m',
                   'extra': {'native_resolution_m': 1, 'encoding': {'flat': 150, 'formula': f'150 + {GAIN} * d / (s + {FLOOR} m), 0..254', 'd': f'DTM minus its mean in a {R_MEAN} m radius',
                                                                    's': f'RMS of d in a {R_VAR} m radius'}}},
 }
@@ -135,20 +135,13 @@ def encode(name: str, v: np.ndarray, a: np.ndarray) -> bytes | None:
         return None
     b = io.BytesIO()
     if name == 'traces-1m':
-        g = Image.fromarray(np.round(v).astype(np.uint8))
-        if a.all():
-            g.save(b, 'avif', quality=Q_TRACES, speed=SPEED, max_threads=1)
-        else:
-            Image.merge('LA', (g, Image.fromarray(a.astype(np.uint8) * 255))).save(b, 'avif', quality=Q_TRACES, speed=SPEED, max_threads=1, advanced=ALPHA)
+        g = np.round(np.where(a, v, 150)).astype(np.uint8); _rgba(np.dstack([g] * 3), a).save(b, 'webp', quality=Q_TRACES, method=4, alpha_quality=100)
     elif name == 'slope-1m':
         pal = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COLOURS] + [[0, 0, 0]], np.uint8)
         _rgba(pal[np.where(a, classify(v), 6)], a).save(b, 'webp', lossless=True, quality=20, method=4)          # 13 ms, 13.2 KB; method 6: 1.7 s, 12.3 KB
     else:
         _rgba(rgb_height(v, a), a).save(b, 'webp', lossless=True, quality=60, method=4, exact=True)
     return b.getvalue()
-
-
-ALPHA = {'a:end-usage': 'q', 'a:cq-level': '0', 'a:lossless': '1'}
 
 
 @functools.lru_cache(128)
