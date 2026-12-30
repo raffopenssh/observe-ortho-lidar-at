@@ -66,7 +66,7 @@ def test_work_copy():
 def test_unit_store_http():
     X._blocks = None
     try:
-        r = X.unit_1m(*U, read=_bumps)
+        r = X.unit_1m(*U, read=_bumps); assert r['cells_error'] is None and r['cells'], r['cells_error']
     except RuntimeError as e:
         print('  (%s, skipped)' % e)
         return

@@ -1,0 +1,138 @@
+"""terrain_cells — four columns per H3 res-12 cell from the 1 m DTM: signs of man-made relief, not proof (docs/terrain-tiles.md).
+
+    bench_pct   % of the cell on level strips 2.5-12 m wide: own slope < 10 deg, surroundings (31 m window, without the strip) > 15 deg
+    ditch_pct   % in narrow hollows: >= 0.3 m deep, at most 8 m wide (closing with an octagon of 9 m), connected over >= 25 m
+    hollow_pct  % in closed hollows (no outflow) that are >= 0.3 m deep somewhere
+    micro_cm    RMS of d = DTM minus its mean in a 9 m radius, cm
+
+Measured on the 1 m grid across cell borders, then shared out: every 2 m square goes to the cell its centre lies in.  A cell belongs to
+the block that holds its centre, so it is complete in one block.  Called by ``terrain_tiles.unit_1m`` with the DTM it has read anyway.
+"""
+from __future__ import annotations
+
+import ctypes
+import functools
+import math
+import os
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+RES, PARENT = 12, 7
+NCH = 7 ** (RES - PARENT)                       # 16,807 children of a res-7 cell
+COLS = (('bench_pct', np.uint8, 255), ('ditch_pct', np.uint8, 255), ('hollow_pct', np.uint8, 255), ('micro_cm', np.uint16, 65535))
+MARGIN = 130                                    # m read around a block: hollows and ditches up to about this size are seen whole
+
+
+@functools.lru_cache(1)
+def _lib():
+    so = Path(tempfile.gettempdir()) / f'terrain_cells_{os.getuid()}_{os.getpid()}.so'
+    subprocess.check_call(['gcc', '-O2', '-shared', '-fPIC', '-o', str(so), str(Path(__file__).with_name('terrain_cells.c'))]); r = ctypes.CDLL(str(so)); so.unlink()
+    return r
+
+
+# === SECTION: signs on the 1 m grid (pure) ===
+
+def hollows(z: np.ndarray, deep: float = 0.3) -> np.ndarray:
+    from scipy.ndimage import label
+    q = np.ascontiguousarray(np.round((z - z.min()) * 100).astype(np.int32)); w = np.empty_like(q); p = ctypes.c_void_p
+    if _lib().flood(q.ctypes.data_as(p), w.ctypes.data_as(p), *q.shape, int(q.max()) + 2):
+        raise MemoryError('flood')
+    d = w - q; lb, n = label(d > 0, np.ones((3, 3))); ok = np.zeros(n + 1, bool); ok[lb[d >= round(deep * 100)]] = True; ok[0] = False
+    return ok[lb]
+
+
+def _spread(a: np.ndarray, op) -> np.ndarray:
+    """Dilation (np.maximum) or erosion (np.minimum) with an octagon 9 px across: square 5 x 5, then twice the 4-neighbours."""
+    from scipy.ndimage import maximum_filter, minimum_filter
+    a = (maximum_filter if op is np.maximum else minimum_filter)(a, 5, mode='nearest')
+    for _ in range(2):
+        b = a.copy(); op(b[1:], a[:-1], out=b[1:]); op(b[:-1], a[1:], out=b[:-1]); op(b[:, 1:], a[:, :-1], out=b[:, 1:]); op(b[:, :-1], a[:, 1:], out=b[:, :-1]); a = b
+    return a
+
+
+def ditches(z: np.ndarray, deep: float = 0.3, long: float = 25) -> np.ndarray:
+    from scipy.ndimage import find_objects, label
+    m = _spread(_spread(z, np.maximum), np.minimum) - z >= deep; lb, n = label(m, np.ones((3, 3)))
+    ln = np.array([0.0] + [math.hypot(a.stop - a.start, b.stop - b.start) for a, b in find_objects(lb)])
+    return ln[lb] >= long
+
+
+def benches(slope: np.ndarray) -> np.ndarray:
+    from scipy.ndimage import distance_transform_edt as edt, uniform_filter
+    lev = slope < 10
+    if lev.all() or not lev.any():
+        return np.zeros(lev.shape, bool)
+    e = edt(lev).astype(np.float32); keep = lev & (edt(e <= 1.5) <= 1.5)                    # at least 3 px wide
+    if (e > 6.5).any():
+        keep &= edt(e <= 6.5) > 6.5                                                        # not part of a level area over 12 m wide
+    o = (~keep).astype(np.float32); f = lambda a: uniform_filter(a, 31, mode='nearest')    # noqa: E731
+    return keep & (f(slope * o) > 15 * np.maximum(f(o), 1e-3))
+
+
+# === SECTION: cells ===
+
+def lattice(E: np.ndarray, N: np.ndarray, reach: float) -> tuple:
+    """(ids, centre E, centre N, find) of the cells within *reach* m of the middle of the points; find(E, N) = index into ids.
+    H3 is a hexagon lattice with a smooth distortion: local i, j are cubic polynomials of E, N over a few km."""
+    import h3
+    from pyproj import Transformer
+    e0, n0 = float(E.mean()), float(N.mean()); lon, lat = Transformer.from_crs(3035, 4326, always_xy=True).transform(e0, n0)
+    o = h3.latlng_to_cell(lat, lon, RES); c = h3.grid_disk(o, int(reach / 15.5) + 2); ij = np.array([h3.cell_to_local_ij(o, x) for x in c]); ll = np.array([h3.cell_to_latlng(x) for x in c])
+    X, Y = Transformer.from_crs(4326, 3035, always_xy=True).transform(ll[:, 1], ll[:, 0]); ids = np.array([h3.str_to_int(x) for x in c], np.uint64)
+    P = lambda a, b: [np.ones_like(a), a, b, a * a, a * b, b * b, a ** 3, a * a * b, a * b * b, b ** 3]          # noqa: E731
+    k = np.linalg.lstsq(np.stack(P((X - e0) / 1e3, (Y - n0) / 1e3), 1), ij, rcond=None)[0]; m = ij.min(0); T = np.full(ij.max(0) - m + 1, -1, np.int32); T[tuple((ij - m).T)] = np.arange(len(c))
+
+    def find(e, n):
+        a, b = (np.asarray(v, np.float64) for v in ((e - e0) / 1e3, (n - n0) / 1e3)); i = j = 0
+        for t, ci, cj in zip(P(a, b), k[:, 0], k[:, 1]):
+            i = i + ci * t; j = j + cj * t
+        q, r = i, -j; s = -q - r; Q, R, S = np.round(q), np.round(r), np.round(s); dq, dr, ds = abs(Q - q), abs(R - r), abs(S - s)           # cube rounding
+        u = (dq > dr) & (dq > ds); v = ~u & (dr > ds); Q = np.where(u, -R - S, Q); R = np.where(v, -Q - S, R)
+        i, j = Q.astype(int) - m[0], (-R).astype(int) - m[1]; g = (i >= 0) & (j >= 0) & (i < T.shape[0]) & (j < T.shape[1])
+        return np.where(g, T[np.where(g, i, 0), np.where(g, j, 0)], -1)
+    return ids, X, Y, find, ll
+
+
+def block(z: np.ndarray, box, own) -> tuple:
+    """(ids, {column: values}) of the cells with ``own(lon, lat, E, N)``; *z* covers *box* at 1 m, pixel (0, 0) centred on (box[0], box[3])."""
+    import terrain_tiles as tt
+    bad = np.isnan(z); z = tt.fill(z).astype(np.float32); R, C = (n - n % 2 for n in z.shape); s = np.zeros_like(z); s[1:-1, 1:-1] = tt.horn(z)
+    from scipy.fft import next_fast_len
+    p = [next_fast_len(n, True) - n for n in z.shape]; d, _ = tt.relief(np.pad(z, ((0, p[0]), (0, p[1])), 'edge')); d = d[:z.shape[0], :z.shape[1]]
+    two = lambda a: a[:R, :C].reshape(R // 2, 2, C // 2, 2).mean((1, 3), dtype=np.float32).ravel()          # noqa: E731
+    E, N = np.meshgrid(box[0] + 0.5 + 2.0 * np.arange(C // 2), box[3] - 0.5 - 2.0 * np.arange(R // 2)); ids, X, Y, find, ll = lattice(E, N, math.hypot(R, C) / 2 - MARGIN + 40)
+    at = find(E.ravel(), N.ravel()); g = at >= 0; cnt = lambda a: np.bincount(at[g], a[g], ids.size)         # noqa: E731
+    ok = two(~bad); n = cnt(ok); full = np.bincount(at[g], minlength=ids.size); mine = own(ll[:, 1], ll[:, 0], X, Y) & (full > 0); null = (n * 2 < full)[mine]; out = {}
+    for (name, t, no), a in zip(COLS, (benches(s), ditches(z), hollows(z), d * d)):
+        v = cnt(two(a) * ok)[mine] / np.maximum(n[mine], 1e-6); v = np.sqrt(v) * 100 if name == 'micro_cm' else v * 100
+        out[name] = np.where(null, no, np.clip(np.round(v), 0, no - 1 if t is np.uint16 else 100)).astype(t)
+    return ids[mine], out
+
+
+# === SECTION: store ===
+
+def pos(ids: np.ndarray) -> tuple:
+    """(res-7 parent, position 0..16806 among its children): base-7 number of the digits 8..12."""
+    ids = ids.astype(np.uint64); p = np.zeros(ids.shape, np.int64)
+    for r in range(PARENT + 1, RES + 1):
+        p = p * 7 + (ids >> np.uint64(3 * (15 - r)) & np.uint64(7)).astype(np.int64)
+    low = np.uint64((1 << 3 * (15 - PARENT)) - 1); par = (ids & ~(np.uint64(15) << np.uint64(52))) | np.uint64(PARENT) << np.uint64(52) | low
+    return par, p
+
+
+def pack(ids: np.ndarray, cols: dict) -> bytes:
+    o = np.argsort(ids); par, p = pos(ids[o]); u, k = np.unique(par, return_inverse=True); q = k * NCH + p
+    raw = np.array([len(u), len(q)], '<u4').tobytes() + u.astype('<u8').tobytes() + np.diff(q, prepend=0).astype('<u4').view(np.uint8).reshape(-1, 4).T.tobytes()
+    return zlib.compress(raw + b''.join(cols[n][o].astype(np.dtype(t).newbyteorder('<')).tobytes() for n, t, _ in COLS), 6)
+
+
+def unpack(b: bytes) -> tuple:
+    b = zlib.decompress(b); nu, n = np.frombuffer(b, '<u4', 2); u = np.frombuffer(b, '<u8', nu, 8); at = 8 + 8 * int(nu)
+    q = np.ascontiguousarray(np.frombuffer(b, np.uint8, 4 * n, at).reshape(4, -1).T).view('<u4').ravel().astype(np.int64).cumsum(); at += 4 * int(n); out = {}
+    for name, t, _ in COLS:
+        d = np.dtype(t).newbyteorder('<'); out[name] = np.frombuffer(b, d, n, at); at += int(n) * d.itemsize
+    return u, q // NCH, q % NCH, out

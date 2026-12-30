@@ -986,6 +986,9 @@ GET /api/v1/heightfield?bbox=…[&cell=25][&landcover=1]
     rows_major_north_to_south:true, z:[[m a.s.l. | null]], elev_min, elev_max,
     landcover:[[class code]] + landcover_legend when asked}}. cell ≥ 25 (the native grid),
     ≤ 250 000 cells per call. 404 + ready:false where no product ≥ 2.1 grid exists yet.
+    Where a value lies (row r, column c, both from 0, bbox = w,s,e,n): lat_mid = (s + n) / 2;
+    lon = w + c * cell_m / (111320 * cos(lat_mid)); lat = n - r * cell_m / 110540. Do not spread the cells evenly over the
+    bbox: the last row and column lie up to one cell beyond it, which puts heights several metres off their place.
 GET /tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif
     1 m hillshade of Austria: 512 px AVIF tiles, z 12–16 (Leaflet: tileSize 512, zoomOffset -1), flat ground = 180, light from
     four directions so that cliffs stay readable. Transparent outside Austria (alpha), 204 = no tile there at all.

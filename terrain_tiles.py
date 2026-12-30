@@ -203,33 +203,152 @@ def base_block(z: np.ndarray, box, E, N) -> tuple:
     return f(horn(z), rc - 1), f(grey(d, s)[:z.shape[0], :z.shape[1]]), ok
 
 
-def pyramid(name: str, v: np.ndarray, a: np.ndarray, ux: int, uy: int, zmax: int) -> list:
+def cut(name: str, v: np.ndarray, a: np.ndarray, z: int, x: int, y: int, down: int) -> tuple:
+    """(tiles, v, a): tiles of zoom z .. down from arrays whose corner is tile (x, y) of zoom z; v, a come back folded once more."""
     out = []
-    for z in range(zmax, ZU - 1, -1):
-        k = 1 << (z - ZU)
-        for j in range(k):
-            for i in range(k):
+    while z >= down:
+        for j in range(v.shape[0] // T):
+            for i in range(v.shape[1] // T):
                 s = np.s_[j * T:(j + 1) * T, i * T:(i + 1) * T]; b = encode(name, v[s], a[s])
                 if b:
-                    out.append((tid(z, ux * k + i, uy * k + j), b))
-        if z > ZU:
-            v, a = fold(v, a)
-    return out
+                    out.append((tid(z, x + i, y + j), b))
+        v, a = fold(v, a); z -= 1; x >>= 1; y >>= 1
+    return out, v, a
 
 
-def unit_1m(ux: int, uy: int, read=None) -> dict:
-    """slope-1m and traces-1m of one z 12 unit from one read of the DTM."""
-    n = (1 << (16 - ZU)) * T; S = np.zeros((n, n), np.float32); G = np.full((n, n), 150, np.float32); A = np.zeros((n, n), bool); bl = _boxes(ux, uy)
+def pyramid(name: str, v: np.ndarray, a: np.ndarray, ux: int, uy: int, zmax: int) -> list:
+    k = 1 << (zmax - ZU)
+    return cut(name, v, a, zmax, ux * k, uy * k, ZU)[0]
+
+
+# flat tiles of hillshade-1m: AVIF q45 leaves 1-3 grey levels, too much once a map raises the contrast on level ground
+LEVEL, FLAT_SHARE = 8, 0.5      # greys around 180 (about 2.5 deg); share of the tile's opaque pixels
+
+
+def is_flat(g: np.ndarray, a: np.ndarray) -> bool:
+    n = int(a.sum())
+    return n > 0 and int((a & (abs(g - 180.0) <= LEVEL)).sum()) >= FLAT_SHARE * n
+
+
+def flat_error(g: np.ndarray, a: np.ndarray, d: np.ndarray) -> tuple:
+    """(share of opaque pixels more than 1 grey off, the same on smooth level ground only)."""
+    from scipy.ndimage import maximum_filter, minimum_filter
+    e = (abs(d.astype(int) - g) > 1) & a; sm = a & (abs(g.astype(int) - 180) <= LEVEL) & (maximum_filter(g, 5).astype(int) - minimum_filter(g, 5) <= 3)
+    return e.sum() / max(int(a.sum()), 1), e[sm].mean() if sm.any() else 0.0
+
+
+def encode_flat(g: np.ndarray, a: np.ndarray, start: int = 1) -> tuple:
+    """(AVIF, step) with 99 % of the pixels within 1 grey, smooth level ground 99.8 %; the lowest quality of QF that does it."""
+    from PIL import Image
+    im = Image.fromarray(g) if a.all() else Image.merge('LA', (Image.fromarray(np.where(a, g, 180).astype(np.uint8)), Image.fromarray(a.astype(np.uint8) * 255))); seen = {}
+
+    def go(k):
+        if k not in seen:
+            b = io.BytesIO(); im.save(b, 'avif', quality=QF[k], speed=8, max_threads=1, **({} if a.all() else {'advanced': ALPHA})); q = Image.open(io.BytesIO(b.getvalue())).convert('LA'); e, f = flat_error(g, a, np.asarray(q)[..., 0]); seen[k] = (b.getvalue(), e <= 0.01 and f <= 0.002)
+        return seen[k][1]
+    k = start
+    if go(k):
+        while k and go(k - 1):
+            k -= 1
+    else:
+        while k < len(QF) - 1 and not go(k):
+            k += 1
+        go(k)
+    return seen[k][0], k
+
+
+QF = (75, 82, 88, 92, 95, 97, 100)
+ALPHA = {'a:end-usage': 'q', 'a:cq-level': '0', 'a:lossless': '1'}
+
+
+def shade_block(R, x: int, y: int) -> tuple:
+    """(grey uint8, ok) of BLOCK x BLOCK z 16 tiles, bit for bit what hillshade_1m.build_unit computes before AVIF."""
+    import austria_mask
+    import hillshade_1m as h
+    E, N, m = h.lattice(x, y, BLOCK); ins = austria_mask.inside(E[1:-1, 1:-1], N[1:-1, 1:-1]); box = (int(E.min()) - 8, int(N.min()) - 8, int(E.max()) + 9, int(N.max()) + 9); n = BLOCK * T
+    dtm = R('DTM', box) if ins.any() else None
+    if dtm is None or np.isnan(dtm).all():
+        return np.full((n, n), 180, np.uint8), np.zeros((n, n), bool)
+    v = h.shade(h.sample(dtm, box[0], box[3], E, N), m); ok = ins & np.isfinite(v)
+    return np.where(ok, np.round(np.nan_to_num(v, nan=180.0)), 180).astype(np.uint8), ok
+
+
+class _Flat:
+    """The flat tiles of one unit."""
+    def __init__(self, read, ux, uy):
+        self.read, self.u, self.k, self.out, self.n = read, (ux, uy), 1 << (16 - ZU), [], 2
+        self.low = {}; self.level = np.zeros((self.k // BLOCK,) * 2)
+
+    def _tiles(self, g, a, z, x, y, down):
+        while z >= down:
+            for j in range(g.shape[0] // T):
+                for i in range(g.shape[1] // T):
+                    s = np.s_[j * T:(j + 1) * T, i * T:(i + 1) * T]; q = np.round(g[s]).astype(np.uint8)
+                    if is_flat(q, a[s]):
+                        b, self.n = encode_flat(q, a[s], self.n); self.out.append((tid(z, x + i, y + j), b))
+            g, a = fold(g, a); z -= 1; x >>= 1; y >>= 1
+        return g, a
+
+    def shade(self, j, i):
+        x, y = self.u[0] * self.k + i, self.u[1] * self.k + j; g, a = shade_block(self.read, x, y); self.low[j, i] = self._tiles(g, a, 16, x, y, 14)
+
+    def block(self, j, i, deg, ok):
+        """deg: slope at z 16.  Shades the block when any of its tiles can be flat."""
+        lv = ((deg < 4) & ok).reshape(BLOCK, T, BLOCK, T).mean((1, 3)); n = ok.reshape(BLOCK, T, BLOCK, T).mean((1, 3)); self.level[j // BLOCK, i // BLOCK] = lv.mean()
+        if ((n > 0) & (lv >= 0.8 * FLAT_SHARE * n)).any():
+            self.shade(j, i)
+
+    def finish(self, blocks):
+        q = self.level.reshape(2, 2, 2, 2).mean((1, 3))
+        if q.max() < 0.8 * FLAT_SHARE * min(1, len(blocks) / 16):                # no z 13 tile can be flat, so z 12 cannot either
+            return self.out
+        h = T >> 1; G = np.full((2 * T, 2 * T), 180, np.float32); A = np.zeros(G.shape, bool)
+        for j, i in blocks:
+            if (j, i) not in self.low:
+                self.shade(j, i)
+            g, a = self.low[j, i]; s = np.s_[j // BLOCK * h:(j // BLOCK + 1) * h, i // BLOCK * h:(i // BLOCK + 1) * h]; G[s] = np.where(a, g, 180); A[s] = a
+        self._tiles(G, A, 13, self.u[0] * 2, self.u[1] * 2, 12)
+        return self.out
+
+
+def unit_1m(ux: int, uy: int, read=None, more: bool = True) -> dict:
+    """One z 12 unit from one read of the DTM: slope-1m, traces-1m and, with ``more``, the flat tiles of hillshade-1m ('flat') and the
+    cell columns ('cells', packed; None and 'cells_error' when they fail: they never stop the tiles).  Base blocks are finished one by one."""
+    import terrain_cells as tc
+    from hillshade_tiles import _to3035
+    k = 1 << (16 - ZU); bl = _boxes(ux, uy); h = T >> 1; names = ('slope-1m', 'traces-1m'); out = {n: [] for n in names}; low = {n: np.zeros((2 * T, 2 * T), np.float32) for n in names}; A = np.zeros((2 * T, 2 * T), bool)
     if read is None:
-        R = _blocks(); have = [b for b in bl if R.ti.find_tiles_for_bbox(*b[3])]; R.plan([('DTM', b[3]) for b in have]); bl = have; read = lambda b: R.read('DTM', b)     # noqa: E731
-    k = 1 << (16 - ZU)
+        R = _blocks(); bl = [b for b in bl if R.ti.find_tiles_for_bbox(*b[3])]; read = R.read
+        R.plan([('DTM', (b[3][0] - D, b[3][1] - D, b[3][2] + D, b[3][3] + D)) for b in bl for D in ((tc.MARGIN - MARGIN) * more,)])
+    else:
+        f = read; read = lambda _, b: f(b)     # noqa: E731
+    flat = _Flat(read, ux, uy); D = tc.MARGIN - MARGIN if more else 0; ids, cols, err, done = [], [], None, []
     for j, i, ins, box in bl:
-        z = read(box)
+        big = (box[0] - D, box[1] - D, box[2] + D, box[3] + D); w = read('DTM', big); z = w[D:w.shape[0] - D, D:w.shape[1] - D] if D else w
         if np.isnan(z).all():
             continue
-        E, N = grid(16, ux * k + i, uy * k + j, BLOCK); a, b, ok = base_block(z, box, E, N); s = np.s_[j * T:(j + BLOCK) * T, i * T:(i + BLOCK) * T]
-        ok &= ins; S[s] = np.where(ok, a, 0); G[s] = np.where(ok, b, 150); A[s] = ok
-    return {'slope-1m': pyramid('slope-1m', S, A, ux, uy, 16), 'traces-1m': pyramid('traces-1m', G, A, ux, uy, 16)}
+        x, y = ux * k + i, uy * k + j; E, N = grid(16, x, y, BLOCK); a, b, ok = base_block(z, box, E, N); ok &= ins; s = np.s_[j // BLOCK * h:(j // BLOCK + 1) * h, i // BLOCK * h:(i // BLOCK + 1) * h]; done.append((j, i))
+        for n, v, no in (('slope-1m', a, 0), ('traces-1m', b, 150)):
+            t, v, q = cut(n, np.where(ok, v, no).astype(np.float32), ok, 16, x, y, 14); out[n] += t; low[n][s] = np.where(q, v, no); A[s] = q
+        if more:
+            flat.block(j, i, a, ok)
+            if err is None:
+                try:
+                    def own(lon, lat, e, n, X=x // BLOCK, Y=y // BLOCK):
+                        import austria_mask
+                        m = 2.0 ** 14; q = np.zeros(lon.size, bool)
+                        for de, dn in ((0, 0), (11, 0), (-11, 0), (0, 11), (0, -11)):
+                            q |= austria_mask.inside(e + de, n + dn)
+                        return q & (np.floor((lon + 180) / 360 * m) == X) & (np.floor((1 - np.arcsinh(np.tan(np.radians(lat))) / math.pi) / 2 * m) == Y)
+                    p, c = tc.block(w, big, own); ids.append(p); cols.append(c)
+                except Exception as q:  # noqa: BLE001 — columns may fail, tiles may not
+                    err = f'{type(q).__name__}: {q}'
+    for n in names:
+        out[n] += cut(n, low[n], A, 13, ux * 2, uy * 2, ZU)[0]
+    if more:
+        out['flat'] = flat.finish(done); out['cells_error'] = err
+        out['cells'] = None if err or not ids else tc.pack(np.concatenate(ids), {n: np.concatenate([c[n] for c in cols]) for n, _, _ in tc.COLS})
+    return out
 
 
 def pack_cm(h: np.ndarray, a: np.ndarray, ok: np.ndarray) -> bytes:
@@ -253,6 +372,13 @@ def unpack_cm(b: bytes, dm=None) -> tuple:
     else:
         cm = np.ascontiguousarray(q.reshape(4, -1).T).view('<i4').reshape(n, n).astype(np.int64).cumsum(0).cumsum(1)
     return cm / 100 - 10000, cm > 0
+
+
+def side(name: str) -> sqlite3.Connection:
+    """Stores filled beside a set: 'hillshade_flat' (tile) and 'terrain_cells' (unit blobs)."""
+    c = sqlite3.connect(db_path('height').with_name(name + '.sqlite'), timeout=60); c.execute('PRAGMA page_size=512' if name == 'hillshade_flat' else 'PRAGMA page_size=4096')
+    c.execute('CREATE TABLE IF NOT EXISTS tile (id INTEGER PRIMARY KEY, data BLOB NOT NULL)'); c.execute('CREATE TABLE IF NOT EXISTS unit (id INTEGER PRIMARY KEY, data BLOB, error TEXT)'); c.commit()
+    return c
 
 
 def work_path() -> Path:
@@ -338,7 +464,7 @@ def build(names, workers: int = 2, only=None) -> dict:
     for c in db.values():
         with c:
             c.execute('INSERT OR REPLACE INTO meta VALUES ("dataset", ?)', (str(tile_index.DEFAULT_DATASET),)); c.execute('INSERT OR REPLACE INTO meta VALUES ("units", ?)', (str(len(al)),))
-    wk = None
+    wk = None; sd = {n: side(n) for n in ('hillshade_flat', 'terrain_cells')} if names != ('height',) else {}
     if names == ('height',):
         wk = sqlite3.connect(work_path(), timeout=60); wk.execute('CREATE TABLE IF NOT EXISTS unit (id INTEGER PRIMARY KEY, data BLOB NOT NULL)'); wk.commit()
     have = set.intersection(*({r[0] for r in c.execute('SELECT id FROM unit')} for c in db.values()))
@@ -360,6 +486,15 @@ def build(names, workers: int = 2, only=None) -> dict:
                 if wk is not None:              # first: a unit marked as done always has its work copy
                     with wk:
                         wk.execute('INSERT OR REPLACE INTO unit VALUES (?,?)', (tid(ZU, *u), r['work']))
+                for k, c in sd.items():
+                    with c:
+                        if k == 'hillshade_flat':
+                            c.executemany('INSERT OR REPLACE INTO tile VALUES (?,?)', r['flat']); size['flat'] = size.get('flat', 0) + sum(len(d) for _, d in r['flat'])
+                        else:
+                            size['cells'] = size.get('cells', 0) + len(r['cells'] or b'')
+                            if r['cells_error']:
+                                print(f'unit {u}: columns failed, tiles are fine: {r["cells_error"]}', flush=True)
+                        c.execute('INSERT OR REPLACE INTO unit VALUES (?,?,?)', (tid(ZU, *u), r['cells'] if k == 'terrain_cells' else None, r['cells_error']))
                 for k, c in db.items():
                     b = sum(len(d) for _, d in r[k]); size[k] += b
                     with c:
