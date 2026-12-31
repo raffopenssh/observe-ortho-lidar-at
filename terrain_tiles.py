@@ -42,7 +42,7 @@ COLOURS = ('#dee2d6', '#acca96', '#eede84', '#eea64e', '#d0583c', '#80305c')
 R_MEAN, R_VAR = 9, 36           # m, radii of the mean and of the RMS
 GAIN, FLOOR = 40, 0.10          # grey per s; m (0.05 shows plough lines in the plains, 0.20 loses fine tracks)
 MARGIN = R_MEAN + R_VAR + 3     # m
-Q_TRACES = 37                   # AVIF, one third smaller than the approved WebP q30 and closer to the exact greys in every measure (31 Dec 2026)
+Q_TRACES = {16: 38, 15: 38, 14: 40, 13: 43, 12: 43}             # AVIF; no zoom further from the exact greys than the approved WebP q30, a third smaller at z 16 (31 Dec 2026)
 SPEED = int(os.environ.get('TERRAIN_AVIF_SPEED') or 6)          # 8: 15-20 % larger, half the time; same accuracy
 PSNR = {'tune': 'psnr', 'aq-mode': '0', 'deltaq-mode': '0'}     # bytes where the error is, not where an eye would look
 SEA = 100_000                   # terrain-RGB of 0 m, under transparent pixels
@@ -60,7 +60,7 @@ SETS = {
                   'extra': {'native_resolution_m': 1, 'encoding': {'flat': 150, 'formula': f'150 + {GAIN} * d / (s + {FLOOR} m), 0..254', 'd': f'DTM minus its mean in a {R_MEAN} m radius',
                                                                    's': f'RMS of d in a {R_VAR} m radius'}}},
 }
-SETS['traces-1m']['algo'] += f'.{GAIN}.{FLOOR}.a{Q_TRACES}'
+SETS['traces-1m']['algo'] += f'.{GAIN}.{FLOOR}.a38'
 
 
 # === SECTION: pixels (pure) ===
@@ -137,14 +137,14 @@ def _la(g: np.ndarray, a: np.ndarray):
     return Image.fromarray(g) if a.all() else Image.merge('LA', (Image.fromarray(g), Image.fromarray(a.astype(np.uint8) * 255)))
 
 
-def encode(name: str, v: np.ndarray, a: np.ndarray) -> bytes | None:
+def encode(name: str, v: np.ndarray, a: np.ndarray, z: int = 16) -> bytes | None:
     """The stored tile; None = nothing in it.  Alpha is 0 or 255 in every set."""
     from PIL import Image
     if not a.any():
         return None
     b = io.BytesIO()
     if name == 'traces-1m':
-        g = np.round(np.where(a, v, 150)).astype(np.uint8); _la(g, a).save(b, 'avif', quality=Q_TRACES, speed=SPEED, max_threads=1, advanced=PSNR if a.all() else {**PSNR, **ALPHA})
+        g = np.round(np.where(a, v, 150)).astype(np.uint8); _la(g, a).save(b, 'avif', quality=Q_TRACES[z], speed=SPEED, max_threads=1, advanced=PSNR if a.all() else {**PSNR, **ALPHA})
     elif name == 'slope-1m':
         return tf.pack_classes(tf.classes(v, a, LIMITS))         # half the bytes of lossless WebP, which is made on request (slope_webp)
     else:
@@ -173,7 +173,7 @@ def _png(b: bytes) -> bytes:
 def _traces_webp(b: bytes) -> bytes:
     """For programs without AVIF (QGIS): high quality, so that the second lossy step adds next to nothing."""
     from PIL import Image
-    im = Image.open(io.BytesIO(b)); o = io.BytesIO(); im.convert('RGBA' if 'A' in im.mode else 'RGB').save(o, 'WEBP', quality=90, method=2, alpha_quality=100)
+    im = Image.open(io.BytesIO(b)); o = io.BytesIO(); im.convert('RGBA' if 'A' in im.mode else 'RGB').save(o, 'WEBP', quality=95, method=2, alpha_quality=100)
     return o.getvalue()
 
 
@@ -239,7 +239,7 @@ def cut(name: str, v: np.ndarray, a: np.ndarray, z: int, x: int, y: int, down: i
     while z >= down:
         for j in range(v.shape[0] // T):
             for i in range(v.shape[1] // T):
-                s = np.s_[j * T:(j + 1) * T, i * T:(i + 1) * T]; b = encode(name, v[s], a[s])
+                s = np.s_[j * T:(j + 1) * T, i * T:(i + 1) * T]; b = encode(name, v[s], a[s], z)
                 if b:
                     out.append((tid(z, x + i, y + j), b))
         v, a = fold(v, a); z -= 1; x >>= 1; y >>= 1
