@@ -89,3 +89,5 @@ data/night_notes.log
 data/hillshade_flat.sqlite*
 data/hillshade_low.sqlite*
 data/terrain_cells*.sqlite*
+data/.terrain_install/
+data/disk_forecast*

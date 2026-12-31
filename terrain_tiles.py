@@ -28,12 +28,14 @@ from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
+import terrain_fast as tf
 from flask import Blueprint, Response, jsonify, request
 
-from hillshade_1m import BLOCK, BOUNDS, T, ZU, _SCHEMA, fold, tid, units, webp as _avif_webp
+from hillshade_1m import BLOCK, BOUNDS, T, ZU, _SCHEMA, tid, units, webp as _avif_webp
 
 log = logging.getLogger('terrain_tiles')
 bp = Blueprint('terrain_tiles', __name__)
+fold = tf.fold
 
 LIMITS = (5, 10, 20, 30, 40)                                    # deg, lower bound included
 COLOURS = ('#dee2d6', '#acca96', '#eede84', '#eea64e', '#d0583c', '#80305c')
@@ -137,11 +139,20 @@ def encode(name: str, v: np.ndarray, a: np.ndarray) -> bytes | None:
     if name == 'traces-1m':
         g = np.round(np.where(a, v, 150)).astype(np.uint8); _rgba(np.dstack([g] * 3), a).save(b, 'webp', quality=Q_TRACES, method=4, alpha_quality=100)
     elif name == 'slope-1m':
-        pal = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COLOURS] + [[0, 0, 0]], np.uint8)
-        _rgba(pal[np.where(a, classify(v), 6)], a).save(b, 'webp', lossless=True, quality=20, method=4)          # 13 ms, 13.2 KB; method 6: 1.7 s, 12.3 KB
+        return tf.pack_classes(tf.classes(v, a, LIMITS))         # half the bytes of lossless WebP, which is made on request (slope_webp)
     else:
         _rgba(rgb_height(v, a), a).save(b, 'webp', lossless=True, quality=60, method=4, exact=True)
     return b.getvalue()
+
+
+PALETTE = np.array([[int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in COLOURS] + [[0, 0, 0]], np.uint8)
+
+
+@functools.lru_cache(256)
+def slope_webp(b: bytes) -> bytes:
+    """Lossless WebP of a stored slope tile."""
+    c = tf.unpack_classes(b); o = io.BytesIO(); _rgba(PALETTE[c], c < 6).save(o, 'webp', lossless=True, quality=20, method=4)          # 13 ms; method 6: 1.7 s, 7 % smaller
+    return o.getvalue()
 
 
 @functools.lru_cache(128)
@@ -152,7 +163,7 @@ def _png(b: bytes) -> bytes:
 
 
 def convert(name: str, b: bytes, ext: str) -> bytes:
-    have = SETS[name]['ext']
+    have = SETS[name]['ext']; b = slope_webp(b) if b[:2] == tf.MAGIC else b
     return b if ext == have else _png(b) if ext == 'png' else _avif_webp(b)
 
 
@@ -163,8 +174,7 @@ def grid(z: int, x: int, y: int, n: int) -> tuple:
     from hillshade_tiles import _to3035
     k = 2.0 ** z; m = n * T; c = np.arange(0, m + 1, 32) - 0.0; p = c / T                    # pixel edges; centres lie between
     E, N = _to3035().transform(*np.meshgrid((x + p) / k * 360 - 180, np.degrees(np.arctan(np.sinh(math.pi * (1 - 2 * (y + p) / k))))))
-    q = (np.arange(m) + 0.5) / 32; i = q.astype(int); W = np.zeros((m, c.size)); W[np.arange(m), i] = 1 - (q - i); W[np.arange(m), i + 1] = q - i
-    return tuple(W @ (a - a[0, 0]) @ W.T + a[0, 0] for a in (E, N))
+    return tuple(tf.lerp32(a - a[0, 0], m) + a[0, 0] for a in (E, N))
 
 
 _R = None
@@ -196,15 +206,14 @@ def base_block(z: np.ndarray, box, E, N, keep: dict | None = None) -> tuple:
     """(slope deg, grey, ok) at the points from the 1 m heights of *box*; pixel (0, 0) is centred on (box[0], box[3]).
     *keep* gets the filled heights, the slope and d on the 1 m grid (for the cell columns)."""
     from scipy.fft import next_fast_len
-    from scipy.ndimage import map_coordinates
-    bad = np.isnan(z); gaps = bool(bad.any()); z = fill(z) if gaps else z; rc = np.stack([box[3] - N, E - box[0]]); f = lambda a, r=rc: map_coordinates(a, r, order=1, output=np.float32)     # noqa: E731
+    bad = np.isnan(z); gaps = bool(bad.any()); z = fill(z) if gaps else z; f = lambda a, o=0.0: tf.bilin(a, E, N, box[0], box[3], o)     # noqa: E731
     p = [next_fast_len(n, True) - n for n in z.shape]; w = lambda a, m: np.pad(a, ((0, p[0]), (0, p[1])), m)       # noqa: E731
     d, s = relief(w(z, 'edge'), w(~bad, 'edge') if gaps else None)
     ok = f(bad.astype(np.float32)) <= 0.01 if gaps else np.ones(E.shape, bool)              # as in hillshade_1m.sample
     h = horn(z); g = grey(d, s)[:z.shape[0], :z.shape[1]].astype(np.float32); del s
     if keep is not None:
         keep.update(bad=bad, z=z, slope=np.pad(h, 1, 'edge').astype(np.float32), d=d[:z.shape[0], :z.shape[1]].astype(np.float32))
-    return f(h, rc - 1), f(g), ok
+    return f(h, -1.0), f(g), ok
 
 
 def cut(name: str, v: np.ndarray, a: np.ndarray, z: int, x: int, y: int, down: int) -> tuple:
@@ -235,24 +244,27 @@ def is_flat(g: np.ndarray, a: np.ndarray) -> bool:
 
 
 def _smooth(g: np.ndarray, r: float) -> np.ndarray:
-    from scipy.ndimage import maximum_filter, minimum_filter
-    g = g.astype(np.float32); return maximum_filter(g, 5) - minimum_filter(g, 5) <= r
+    return tf.smooth(g, r)
 
 
-def flat_error(g: np.ndarray, a: np.ndarray, d: np.ndarray) -> tuple:
+def _level(g: np.ndarray, a: np.ndarray) -> np.ndarray:
+    return a & (abs(g.astype(np.int16) - 180) <= LEVEL) & _smooth(g, SMOOTH)
+
+
+def flat_error(g: np.ndarray, a: np.ndarray, d: np.ndarray, sm=None) -> tuple:
     """(share of opaque pixels more than 1 grey off, the same on smooth level ground only)."""
-    e = (abs(d.astype(int) - g) > 1) & a; sm = a & (abs(g.astype(int) - 180) <= LEVEL) & _smooth(g, SMOOTH)
+    e = (d.astype(np.int16) - g + 1).view(np.uint16) > 2; e &= a; sm = _level(g, a) if sm is None else sm
     return e.sum() / max(int(a.sum()), 1), e[sm].mean() if sm.any() else 0.0
 
 
 def encode_flat(g: np.ndarray, a: np.ndarray, start: int = 1) -> tuple:
     """(AVIF, step) with 99 % of the pixels within 1 grey, smooth level ground 99.8 %; the lowest quality of QF that does it."""
     from PIL import Image
-    im = Image.fromarray(g) if a.all() else Image.merge('LA', (Image.fromarray(np.where(a, g, 180).astype(np.uint8)), Image.fromarray(a.astype(np.uint8) * 255))); seen = {}
+    im = Image.fromarray(g) if a.all() else Image.merge('LA', (Image.fromarray(np.where(a, g, 180).astype(np.uint8)), Image.fromarray(a.astype(np.uint8) * 255))); seen = {}; sm = _level(g, a)
 
     def go(k):
         if k not in seen:
-            b = io.BytesIO(); im.save(b, 'avif', quality=QF[k], speed=8, max_threads=1, **({} if a.all() else {'advanced': ALPHA})); q = Image.open(io.BytesIO(b.getvalue())).convert('LA'); e, f = flat_error(g, a, np.asarray(q)[..., 0]); seen[k] = (b.getvalue(), e <= 0.01 and f <= 0.002)
+            b = io.BytesIO(); im.save(b, 'avif', quality=QF[k], speed=8, max_threads=1, **({} if a.all() else {'advanced': ALPHA})); q = Image.open(io.BytesIO(b.getvalue())); e, f = flat_error(g, a, np.asarray(q if q.mode == 'RGB' else q.convert('RGB'))[..., 0], sm); seen[k] = (b.getvalue(), e <= 0.01 and f <= 0.002)
         return seen[k][1]
     k = start
     if go(k):
@@ -269,15 +281,23 @@ QF = (75, 82, 88, 92, 95, 97, 100)
 ALPHA = {'a:end-usage': 'q', 'a:cq-level': '0', 'a:lossless': '1'}
 
 
+def _halo(x: int, y: int) -> tuple:
+    """hillshade_1m.lattice(x, y, BLOCK), exact every 32 px, linear between."""
+    from hillshade_tiles import _to3035
+    k = 2.0 ** 16; n = BLOCK * T + 2; m = -(-n // 32) * 32; p = (np.arange(0, m + 1, 32) - 1) / T; lat = np.degrees(np.arctan(np.sinh(math.pi * (1 - 2 * (y + p) / k))))
+    E, N = _to3035().transform(*np.meshgrid((x + p) / k * 360 - 180, lat)); mid = math.atan(math.sinh(math.pi * (1 - 2 * (y + (n // 2 - 0.5) / T) / k)))
+    return tuple(tf.lerp32(a - a[0, 0], m)[:n, :n] + a[0, 0] for a in (E, N)) + (40075016.686 * math.cos(mid) / k / T,)
+
+
 def shade_block(R, x: int, y: int) -> tuple:
-    """(grey uint8, ok) of BLOCK x BLOCK z 16 tiles, bit for bit what hillshade_1m.build_unit computes before AVIF."""
+    """(grey uint8, ok) of BLOCK x BLOCK z 16 tiles, what hillshade_1m.build_unit computes before AVIF (points < 1 mm off)."""
     import austria_mask
     import hillshade_1m as h
-    E, N, m = h.lattice(x, y, BLOCK); ins = austria_mask.inside(E[1:-1, 1:-1], N[1:-1, 1:-1]); box = (int(E.min()) - 8, int(N.min()) - 8, int(E.max()) + 9, int(N.max()) + 9); n = BLOCK * T
+    E, N, m = _halo(x, y); ins = austria_mask.inside(E[1:-1, 1:-1], N[1:-1, 1:-1]); box = (int(E.min()) - 8, int(N.min()) - 8, int(E.max()) + 9, int(N.max()) + 9); n = BLOCK * T
     dtm = R('DTM', box) if ins.any() else None
     if dtm is None or np.isnan(dtm).all():
         return np.full((n, n), 180, np.uint8), np.zeros((n, n), bool)
-    v = h.shade(h.sample(dtm, box[0], box[3], E, N), m); ok = ins & np.isfinite(v)
+    v = h.shade(h.sample(dtm, box[0], box[3], E, N) if np.isnan(dtm).any() else tf.cubic(dtm, E, N, box[0], box[3]), m); ok = ins & np.isfinite(v)
     return np.where(ok, np.round(np.nan_to_num(v, nan=180.0)), 180).astype(np.uint8), ok
 
 
@@ -523,6 +543,28 @@ def build(names, workers: int = 2, only=None) -> dict:
 
 # === SECTION: store ===
 
+def recode() -> dict:
+    """slope-1m tiles stored as WebP -> class code, in small commits beside a running build; the freed pages are used again."""
+    from PIL import Image
+    c = _open_rw('slope-1m'); lut = {int(r) << 16 | int(g) << 8 | int(b): i for i, (r, g, b) in enumerate(PALETTE[:6])}; at = -1; n = old = new = 0; key = np.array(sorted(lut)); val = np.array([lut[k] for k in key], np.uint8)
+    while rows := c.execute('SELECT id, data FROM tile WHERE id > ? ORDER BY id LIMIT 200', (at,)).fetchall():
+        at = rows[-1][0]; out = []
+        for i, d in rows:
+            if d[:4] == b'RIFF':
+                q = np.asarray(Image.open(io.BytesIO(d)).convert('RGBA')).astype(np.uint32); k = q[..., 0] << 16 | q[..., 1] << 8 | q[..., 2]; j = np.minimum(np.searchsorted(key, k), 5); a = q[..., 3] > 0
+                if (key[j] != k)[a].any():
+                    raise SystemExit(f'tile {i}: unknown colour')
+                m = np.where(a, val[j], 6).astype(np.uint8); b = tf.pack_classes(m)
+                if (tf.unpack_classes(b) != m).any():
+                    raise SystemExit(f'tile {i}: code does not come back')
+                out.append((b, i)); n += 1; old += len(d); new += len(b)
+        if out:
+            with c:
+                c.executemany('UPDATE tile SET data=? WHERE id=?', out)
+    c.close()
+    return {'recoded': n, 'mb_before': round(old / 1e6, 1), 'mb_after': round(new / 1e6, 1)}
+
+
 def db_path(name: str) -> Path:
     return Path(os.environ.get('TERRAIN_TILES_DIR') or Path(__file__).resolve().parent / 'data') / f'{name.replace("-", "_")}.sqlite'
 
@@ -560,7 +602,7 @@ def check(name: str) -> dict:
     c = _ro(name); s = status(name); ok = c.execute('PRAGMA quick_check').fetchone()[0]; n = c.execute('SELECT count(*) FROM tile').fetchone()[0]; bad = 0
     for _, d in c.execute('SELECT id, data FROM tile WHERE id % 97 = 0'):
         try:
-            im = Image.open(io.BytesIO(d)); bad += im.size != (T, T) or ('A' in im.mode and not np.isin(np.asarray(im.getchannel('A')), (0, 255)).all())
+            im = Image.open(io.BytesIO(convert(name, d, SETS[name]['ext']))); bad += im.size != (T, T) or ('A' in im.mode and not np.isin(np.asarray(im.getchannel('A')), (0, 255)).all())
         except Exception:  # noqa: BLE001
             bad += 1
     c.close()
@@ -634,11 +676,11 @@ def tilejson(name):
 
 def main() -> int:
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0]); a.add_argument('--build', nargs='+', choices=list(SETS)); a.add_argument('--workers', type=int, default=2)
-    a.add_argument('--units', help='x,y;x,y (z 12): only these'); a.add_argument('--status', action='store_true'); a.add_argument('--check', choices=list(SETS)); o = a.parse_args(); logging.basicConfig(level=logging.WARNING)
+    a.add_argument('--units', help='x,y;x,y (z 12): only these'); a.add_argument('--status', action='store_true'); a.add_argument('--recode', action='store_true', help='slope tiles stored as WebP -> class code'); a.add_argument('--check', choices=list(SETS)); o = a.parse_args(); logging.basicConfig(level=logging.WARNING)
     if o.build:
         r = build(o.build, o.workers, {tuple(map(int, u.split(','))) for u in o.units.split(';')} if o.units else None); print(json.dumps(r))
         return 1 if r['failed'] or r['left'] else 0
-    r = check(o.check) if o.check else {n: status(n) for n in SETS}; print(json.dumps(r, indent=1))
+    r = recode() if o.recode else check(o.check) if o.check else {n: status(n) for n in SETS}; print(json.dumps(r, indent=1))
     return 0 if r.get('ok', True) else 1
 
 

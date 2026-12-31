@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+import terrain_fast as tf
+
 RES, PARENT = 12, 7
 NCH = 7 ** (RES - PARENT)                       # 16,807 children of a res-7 cell
 COLS = (('bench_pct', np.uint8, 255), ('ditch_pct', np.uint8, 255), ('hollow_pct', np.uint8, 255), ('micro_cm', np.uint16, 65535))
@@ -47,44 +49,33 @@ def hollows(z: np.ndarray, deep: float = 0.3) -> tuple:
     return ok[lb], d >= round(deep * 100)
 
 
-def _spread(a: np.ndarray, op) -> np.ndarray:
-    """Dilation (np.maximum) or erosion (np.minimum) with an octagon 9 px across: square 5 x 5, then twice the 4-neighbours."""
-    from scipy.ndimage import maximum_filter, minimum_filter
-    a = (maximum_filter if op is np.maximum else minimum_filter)(a, 5, mode='nearest')
-    for _ in range(2):
-        b = a.copy(); op(b[1:], a[:-1], out=b[1:]); op(b[:-1], a[1:], out=b[:-1]); op(b[:, 1:], a[:, :-1], out=b[:, 1:]); op(b[:, :-1], a[:, 1:], out=b[:, :-1]); a = b
-    return a
-
-
 def ditches(z: np.ndarray, deep: float = 0.3, long: float = 25) -> np.ndarray:
     from scipy.ndimage import find_objects, label
-    m = _spread(_spread(z, np.maximum), np.minimum) - z >= deep; lb, n = label(m, np.ones((3, 3)))
+    m = tf.closing(z) - z >= deep; lb, n = label(m, np.ones((3, 3)))
     ln = np.array([0.0] + [math.hypot(a.stop - a.start, b.stop - b.start) for a, b in find_objects(lb)])
     return ln[lb] >= long
 
 
 def benches(slope: np.ndarray) -> np.ndarray:
-    from scipy.ndimage import distance_transform_edt as edt, uniform_filter
-    lev = slope < 10
-    if lev.all() or not lev.any():
-        return np.zeros(lev.shape, bool)
-    e = edt(lev).astype(np.float32); keep = lev & (edt(e <= 1.5) <= 1.5)                    # at least 3 px wide
-    if (e > 6.5).any():
-        keep &= edt(e <= 6.5) > 6.5                                                        # not part of a level area over 12 m wide
-    o = (~keep).astype(np.float32); f = lambda a: uniform_filter(a, 31, mode='nearest')    # noqa: E731
-    return keep & (f(slope * o) > 15 * np.maximum(f(o), 1e-3))
+    """>= 3 px wide, not part of a level area over 12 m wide, surroundings over 15 deg."""
+    return tf.benches(slope)
 
 
 # === SECTION: cells ===
+
+@functools.lru_cache(4)
+def _proj(a: int, b: int):
+    from pyproj import Transformer
+    return Transformer.from_crs(a, b, always_xy=True)
+
 
 def lattice(E: np.ndarray, N: np.ndarray, reach: float) -> tuple:
     """(ids, centre E, centre N, find) of the cells within *reach* m of the middle of the points; find(E, N) = index into ids.
     H3 is a hexagon lattice with a smooth distortion: local i, j are cubic polynomials of E, N over a few km."""
     import h3
-    from pyproj import Transformer
-    e0, n0 = float(E.mean()), float(N.mean()); lon, lat = Transformer.from_crs(3035, 4326, always_xy=True).transform(e0, n0)
+    e0, n0 = float(E.mean()), float(N.mean()); lon, lat = _proj(3035, 4326).transform(e0, n0)
     o = h3.latlng_to_cell(lat, lon, RES); c = h3.grid_disk(o, int(reach / 15.5) + 2); ij = np.array([h3.cell_to_local_ij(o, x) for x in c]); ll = np.array([h3.cell_to_latlng(x) for x in c])
-    X, Y = Transformer.from_crs(4326, 3035, always_xy=True).transform(ll[:, 1], ll[:, 0]); ids = np.array([h3.str_to_int(x) for x in c], np.uint64)
+    X, Y = _proj(4326, 3035).transform(ll[:, 1], ll[:, 0]); ids = np.array([h3.str_to_int(x) for x in c], np.uint64)
     P = lambda a, b: [np.ones_like(a), a, b, a * a, a * b, b * b, a ** 3, a * a * b, a * b * b, b ** 3]          # noqa: E731
     ij = ij - ij.min(0)                           # local i, j are large numbers: keep the fractions exact
     k = np.linalg.lstsq(np.stack(P((X - e0) / 1e3, (Y - n0) / 1e3), 1), ij, rcond=None)[0]; T = np.full(ij.max(0) + 1, -1, np.int32); T[tuple(ij.T)] = np.arange(len(c))

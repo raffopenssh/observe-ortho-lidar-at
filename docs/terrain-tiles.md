@@ -8,7 +8,7 @@ Alpha is exactly 0 or 255 (AVIF: lossless alpha), cut on the same outline and th
 |---|---|---|---|
 | Zoom | 7-13 (z 13 = 6.45 m) | 12-16 | 12-16 |
 | Pixels | terrain-RGB, 0.1 m | 6 classes, exact colours | 150 + 40 d / (s + 0.10 m), 0..254 |
-| Stored and served | lossless WebP | lossless WebP | WebP q30 (3-5 greys from the exact value) |
+| Stored and served | lossless WebP | stored as class code (`class_codec.c`, half the bytes of lossless WebP), served as lossless WebP | WebP q30 (3-5 greys from the exact value) |
 
 One WebP per tile; `tiles` and `tiles_webp` hold the same address.  Year-long caching only with the current `?v=`.
 
@@ -49,6 +49,7 @@ moving the file away brings the old 25 m set back. Exaggeration per zoom: JSON `
 ## Run
 
     python3 terrain_tiles.py --build height --workers 2
+    python3 terrain_tiles.py --recode           # slope tiles from before 31 Dec 2026 (WebP) -> class code, also beside a build
     python3 terrain_tiles.py --build slope-1m traces-1m --workers 2     # one read: also flat tiles and cells
     python3 terrain_tiles.py --check height                             # before going live: "ok": true
     python3 tests/test_terrain_tiles.py
@@ -56,3 +57,10 @@ moving the file away brings the old 25 m set back. Exaggeration per zoom: JSON `
 Under 8 GB of free disk a build stops and goes on at the next start.
 Resumable. A killed worker ends the run with an error (no lost units); run it under systemd with `Restart=on-failure`.
 Install like hillshade_1m: copy, `--check` with `TERRAIN_TILES_DIR`, then `mv` into `data/`.
+
+## C parts (`terrain_fast.py`, needs gcc)
+
+`terrain_fast.c` holds the filters (points, classes, smoothness, closing, benches, folding, cubic spline), `class_codec.c` the lossless coder of the
+slope classes; both are compiled once into `~/.cache/srtm_c`. Checked on 31 Dec 2026 against two stored units: all slope and traces tiles and all cell
+columns identical; the flat hillshade greys differ by 1 in 0.01-0.15 % of the pixels before AVIF. CPU per unit about 53 -> 26 s (rock) and 89 -> 51 s (flat land), measured on different units of the same kind.
+Test: `python3 tests/test_terrain_fast.py`.
