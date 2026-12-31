@@ -145,3 +145,93 @@ def unpack(b: bytes) -> tuple:
     for name, t, _ in COLS:
         d = np.dtype(t).newbyteorder('<'); out[name] = np.frombuffer(b, d, n, at); at += int(n) * d.itemsize
     return u, q // NCH, q % NCH, out
+
+
+# === SECTION: national table (one row per res-7 parent) ===
+
+def raw_path() -> Path:
+    """Unit blobs written by the tile run."""
+    return Path(os.environ.get('TERRAIN_TILES_DIR') or Path(__file__).resolve().parent / 'data') / 'terrain_cells.sqlite'
+
+
+def table_path() -> Path:
+    return Path(os.environ.get('TERRAIN_CELLS_DB') or Path(__file__).resolve().parent / 'data' / 'terrain_cells_h3.sqlite')
+
+
+def _planes(cols: dict) -> bytes:
+    """The four columns one after the other, 16,807 values each; u16 as low bytes, then high bytes."""
+    return b''.join(cols[n].tobytes() if t is np.uint8 else cols[n].astype('<u2').view(np.uint8).reshape(-1, 2).T.tobytes() for n, t, _ in COLS)
+
+
+def merge(units_total: int) -> dict:
+    """Unit blobs -> table, written beside and renamed when whole."""
+    import json
+    import sqlite3
+    import time
+    src = sqlite3.connect(f'file:{raw_path()}?mode=ro', uri=True); n, bad = src.execute('SELECT count(*), sum(error IS NOT NULL) FROM unit').fetchone(); part = table_path().with_suffix('.part'); part.unlink(missing_ok=True)
+    if n != units_total or bad:
+        raise SystemExit(f'{n} of {units_total} units, {bad} with errors')
+    c = sqlite3.connect(part); c.execute('PRAGMA page_size=4096'); c.execute('CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)'); c.execute('CREATE TABLE cell7 (id INTEGER PRIMARY KEY, data BLOB NOT NULL)'); c.execute('CREATE TABLE piece (p INTEGER, u INTEGER, a INTEGER, b INTEGER)')
+    for u, d in src.execute('SELECT id, data FROM unit WHERE data IS NOT NULL'):
+        par, k, _, _ = unpack(d); at = np.flatnonzero(np.diff(k, prepend=-1)).tolist() + [k.size]
+        c.executemany('INSERT INTO piece VALUES (?,?,?,?)', [(int(par[k[a]]), u, a, b) for a, b in zip(at, at[1:])])
+    c.execute('CREATE INDEX pi ON piece (p)'); dup = cells = 0; stat = {n_: [0, 0] for n_, _, _ in COLS}; get = functools.lru_cache(24)(lambda u: unpack(src.execute('SELECT data FROM unit WHERE id=?', (u,)).fetchone()[0]))
+    for (p,) in c.execute('SELECT DISTINCT p FROM piece ORDER BY p').fetchall():
+        full = {n_: np.full(NCH, no, t) for n_, t, no in COLS}; seen = np.zeros(NCH, np.uint8)
+        for u, a, b in c.execute('SELECT u, a, b FROM piece WHERE p=?', (p,)).fetchall():
+            _, _, q, cols = get(u); q = q[a:b]; seen[q] += 1
+            for n_ in full:
+                full[n_][q] = cols[n_][a:b]
+        dup += int((seen > 1).sum()); cells += int((seen > 0).sum()); c.execute('INSERT INTO cell7 VALUES (?,?)', (p, zlib.compress(_planes(full), 6)))
+        for n_, _, no in COLS:
+            v = full[n_][full[n_] != no]; stat[n_][0] += v.size; stat[n_][1] += int((v > 0).sum())
+    if dup:
+        raise SystemExit(f'{dup} cells came from two blocks')
+    c.execute('DROP TABLE piece'); doc = {'cells': cells, 'with_value': {k: v[0] for k, v in stat.items()}, 'above_zero': {k: v[1] for k, v in stat.items()}, 'built_at': int(time.time())}
+    doc['version'] = f'{zlib.crc32(json.dumps(doc, sort_keys=True).encode()):08x}'; c.execute('INSERT INTO meta VALUES (?,?)', ('doc', json.dumps(doc))); c.commit(); c.execute('VACUUM'); c.close(); os.replace(part, table_path())
+    return doc
+
+
+@functools.lru_cache(1)
+def table() -> dict | None:
+    """The table's description, None when it is not installed.  Read once per process: a new table needs a restart."""
+    import json
+    import sqlite3
+    try:
+        c = sqlite3.connect(f'file:{table_path()}?mode=ro', uri=True)
+        try:
+            return json.loads(c.execute("SELECT v FROM meta WHERE k='doc'").fetchone()[0])
+        finally:
+            c.close()
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+
+
+@functools.lru_cache(64)
+def _parent(p: int):
+    import sqlite3
+    c = sqlite3.connect(f'file:{table_path()}?mode=ro', uri=True, timeout=5)
+    try:
+        r = c.execute('SELECT data FROM cell7 WHERE id=?', (p,)).fetchone()
+    finally:
+        c.close()
+    return None if r is None else np.frombuffer(zlib.decompress(r[0]), np.uint8).reshape(5, NCH)
+
+
+def lookup(ids: np.ndarray, names) -> dict:
+    """Columns for res-12 ids; null (255, 65535) where there is no terrain."""
+    par, q = pos(np.asarray(ids)); out = {n: np.full(q.size, no, t) for n, t, no in COLS if n in names}
+    for p in np.unique(par):
+        d = _parent(int(p)); m = par == p
+        if d is not None:
+            for k, (n, _, _) in enumerate(COLS):
+                if n in out:
+                    out[n][m] = d[k][q[m]] if k < 3 else d[3][q[m]].astype(np.uint16) | d[4][q[m]].astype(np.uint16) << 8
+    return out
+
+
+if __name__ == '__main__':
+    import argparse
+    import json
+    a = argparse.ArgumentParser(description=__doc__.split('\n')[0]); a.add_argument('--merge', type=int, metavar='UNITS', help='unit blobs -> table; UNITS = 2125 for Austria'); o = a.parse_args()
+    print(json.dumps(merge(o.merge) if o.merge else table(), indent=1))

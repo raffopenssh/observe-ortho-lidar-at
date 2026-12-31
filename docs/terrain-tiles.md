@@ -35,6 +35,10 @@ bench_pct, ditch_pct, hollow_pct, micro_cm per H3 res-12 cell, in `data/terrain_
 Signs, not proof. Null = less than half of the cell has terrain data. Hollows wider than about 130 m at a block edge may be missed.
 When they fail, the tiles of that unit are still stored (`unit.error`).
 
+Delivery: `python3 terrain_cells.py --merge 2125` writes `data/terrain_cells_h3.sqlite` (one row per res-7 cell). `cells_bins.load_bin` looks
+the columns up when a bin, block or sample asks for them; stored bins, their generation and all other ETags stay as they are. Without the
+file the columns do not exist. A new file needs a restart of the web server; the sample is then rebuilt by the next prewarm.
+
 ## New /tiles/hillshade (`hillshade_low.py`)
 
 256 px PNG, z 7-13 from averaged heights, z 14-17 enlarged on request. Served when a complete `data/hillshade_low.sqlite` is there;

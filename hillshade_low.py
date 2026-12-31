@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-ALGO, T, Z0, Z1, ZTOP, FLAT = 'hl-1', 256, 7, 13, 17, 180
+ALGO, T, Z0, Z1, ZTOP, FLAT = 'hl-2', 256, 7, 13, 17, 180
 BOUNDS = (9.4, 46.3, 17.2, 49.1)
 X0, Y0, NX, NY = 67 * 32, 43 * 32, 4 * 32, 3 * 32          # z 12 units covered: whole z 7 tiles (67..70, 43..45)
 AREA = (2213, 1430, 2215, 1432)                             # Johnsbach: z 12 tiles for the exaggeration
@@ -43,12 +43,35 @@ def lat_rows(z: int, y0: int, n: int) -> np.ndarray:
     return np.degrees(np.arctan(np.sinh(math.pi * (1 - 2 * (y0 + 0.5 + np.arange(n)) / (T << z)))))
 
 
+PAD = 4                      # pixels read around a tile
+
+
+def _faces(z: np.ndarray, full: np.ndarray, m) -> np.ndarray:
+    """Mean shade (light of hillshade-1m) of the four faces around each pixel: forward and backward slope in each direction.  Central
+    differences leave crests level, which draws bright lines along every ridge.  A side without full height takes the opposite slope."""
+    from hillshade_1m import AZ
+    c = z[1:-1, 1:-1]; pair = lambda p, q, a, b: (np.where(a, p, np.where(b, q, 0)), np.where(b, q, np.where(a, p, 0)))       # noqa: E731
+    X = pair((z[1:-1, 2:] - c) / m, (c - z[1:-1, :-2]) / m, full[1:-1, 2:], full[1:-1, :-2]); Y = pair((z[2:, 1:-1] - c) / m, (c - z[:-2, 1:-1]) / m, full[2:, 1:-1], full[:-2, 1:-1]); o = 0
+    for dx in X:
+        for dy in Y:
+            g2 = dx * dx + dy * dy; e = np.sqrt(0.5 / (1 + g2)); num = np.zeros_like(g2); den = num.copy()
+            for a in AZ:
+                s, k = math.sin(math.radians(a)), math.cos(math.radians(a)); w = (dx * k + dy * s) ** 2 + 1e-6 * g2 + 1e-12; num += w * np.clip(e * (1 + k * dy - s * dx), 0, 1); den += w
+            o = o + num / den * 255
+    return o / 4
+
+
 def grey(h: np.ndarray, m, k: float) -> np.ndarray:
-    """Shade of heights with a 1 px ring; a neighbour without height counts as level with the pixel."""
-    from hillshade_1m import shade
-    if np.isnan(h).any():
-        c = np.pad(h[1:-1, 1:-1], 1, 'edge'); q = h.copy(); b = np.isnan(q); q[b] = c[b]; q[np.isnan(q)] = np.nanmean(h) if (~np.isnan(h)).any() else 0; h = q
-    return shade(h.astype(np.float64) * k, m)
+    """Shade of a ``window``; its PAD ring is consumed.  Pixels only partly covered by the terrain model (negative there) have a
+    skewed mean height: they take the grey of the nearest full one."""
+    from scipy.ndimage import distance_transform_edt
+    full = np.isfinite(h) & (h > 0); P = PAD - 1; n, c = h.shape; mm = np.broadcast_to(np.asarray(m, np.float64).reshape(-1, 1), (n - 2 * PAD, 1)); mm = np.pad(mm, ((P, P), (0, 0)), 'edge')
+    g = _faces(np.where(full, h, 0).astype(np.float64) * k, full, mm); f = full[1:-1, 1:-1]
+    if not f.all():
+        if not f.any():
+            return np.full((n - 2 * PAD, c - 2 * PAD), float(FLAT))
+        d, ix = distance_transform_edt(~f, return_indices=True); g = np.where(d <= P, g[tuple(ix)], FLAT)
+    return g[P:-P, P:-P]
 
 
 # === SECTION: heights, one memory-mapped grid per zoom ===
@@ -72,17 +95,19 @@ def heights(tmp: Path) -> dict:
                     if r:
                         dm[j * 512:j * 512 + 512, k * 512:k * 512 + 512] = tt.height_of(Image.open(io.BytesIO(r[0])))[0]
         h, ok = tt.unpack_cm(b, dm); q = lambda v: v.reshape(512, 2, 512, 2).sum((1, 3)); c = q(ok.astype(float)); v = q(np.where(ok, h, 0)) / np.maximum(c, 1)       # noqa: E731
-        r, s = (y - Y0) * 2 * T, (x - X0) * 2 * T; G[Z1][r:r + 512, s:s + 512] = np.where(c >= 2, v + 1000, 0); n += 1                                          # 0 = none, heights + 1000
+        r, s = (y - Y0) * 2 * T, (x - X0) * 2 * T; G[Z1][r:r + 512, s:s + 512] = np.where(c >= 2, np.where(c == 4, v + 1000, -v - 1000), 0); n += 1        # height + 1000; 0 = none, negative = partly covered
     for z in range(Z1 - 1, Z0 - 1, -1):
         a, o = G[z + 1], G[z]
         for r in range(0, o.shape[0], 512):
-            v = np.asarray(a[2 * r:2 * r + 1024]); q = lambda u: u.reshape(u.shape[0] // 2, 2, -1, 2).sum((1, 3)); c = q((v > 0).astype(np.float32)); o[r:r + 512] = np.where(c >= 2, q(v.astype(np.float64)) / np.maximum(c, 1), 0)       # noqa: E731
+            v = np.asarray(a[2 * r:2 * r + 1024]); q = lambda u: u.reshape(u.shape[0] // 2, 2, -1, 2).sum((1, 3))       # noqa: E731
+            c = q((v != 0).astype(np.float32)); w = q(abs(v).astype(np.float64)) / np.maximum(c, 1); o[r:r + 512] = np.where(c >= 2, np.where(q((v > 0).astype(np.float32)) == 4, w, -w), 0)
     return {'n': n, **G}
 
 
 def window(G, z: int, r0: int, c0: int, n: int, m: int) -> np.ndarray:
-    """Heights of rows r0-1 .. r0+n, columns c0-1 .. c0+m, NaN where there is none."""
-    a = G[z]; o = np.full((n + 2, m + 2), np.nan, np.float32); r, c = max(r0 - 1, 0), max(c0 - 1, 0); v = np.asarray(a[r:r0 + n + 1, c:c0 + m + 1]); o[r - r0 + 1:r - r0 + 1 + v.shape[0], c - c0 + 1:c - c0 + 1 + v.shape[1]] = np.where(v > 0, v - 1000, np.nan)
+    """Heights + 1000 of n rows, m columns and PAD around them; negative = partly covered, NaN = none."""
+    a = G[z]; o = np.full((n + 2 * PAD, m + 2 * PAD), np.nan, np.float32); R, C = r0 - PAD, c0 - PAD; r, c = max(R, 0), max(C, 0); v = np.asarray(a[r:max(r0 + n + PAD, 0), c:max(c0 + m + PAD, 0)])
+    o[r - R:r - R + v.shape[0], c - C:c - C + v.shape[1]] = np.where(v != 0, v, np.nan)
     return o
 
 
@@ -132,7 +157,7 @@ def inside(z: int, x: int, y: int, n: int = 1) -> np.ndarray:
 def tile_pixels(G, z: int, x: int, y: int, k: float):
     """(grey uint8, alpha) of one stored tile; two pixels beyond the border keep their grey for the enlarged zooms."""
     from scipy.ndimage import binary_dilation
-    s = 12 - z; r0 = y * T - (Y0 * T >> s if s >= 0 else Y0 * T << -s); c0 = x * T - (X0 * T >> s if s >= 0 else X0 * T << -s); h = window(G, z, r0, c0, T, T); ok = np.isfinite(h[1:-1, 1:-1])
+    s = 12 - z; r0 = y * T - (Y0 * T >> s if s >= 0 else Y0 * T << -s); c0 = x * T - (X0 * T >> s if s >= 0 else X0 * T << -s); h = window(G, z, r0, c0, T, T); ok = np.isfinite(h[PAD:-PAD, PAD:-PAD])
     if not ok.any():
         return None
     a = inside(z, x, y) & ok

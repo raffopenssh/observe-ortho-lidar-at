@@ -118,7 +118,7 @@ def zdecompress(b: bytes) -> bytes:
 
 
 def fields_hash(fields) -> str:
-    return hashlib.sha256((','.join(fields) + '|bitmap').encode()).hexdigest()[:8]
+    return hashlib.sha256((','.join(fields) + '|bitmap' + cb.terrain_tok(fields)).encode()).hexdigest()[:8]
 
 
 def block_etag(gen: str, fields) -> str:
@@ -649,7 +649,7 @@ def _sample_paths(res: int) -> tuple[Path, Path]:
 
 
 def sample_gen() -> str:
-    return hashlib.sha256(f'{SAMPLE_ALGO}|{cb.manifest()["generation"]}'.encode()).hexdigest()[:24]
+    return hashlib.sha256(f'{SAMPLE_ALGO}|{cb.manifest()["generation"]}{cb.terrain_tok(cb.TERRAIN_1M)}'.encode()).hexdigest()[:24]
 
 
 def sample_meta(res: int) -> dict | None:

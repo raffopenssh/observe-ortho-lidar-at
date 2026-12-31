@@ -23,6 +23,12 @@ def test_level_and_seams():
     whole = np.round(L.grey(L.window(G, 13, 0, 0, 1024, 1024), L.metres(13, 2860 * 256, 1024), 1.0)); assert (W == whole).all() and W.std() > 10
 
 
+def test_rim():
+    z = HILL.copy(); z[:, :300] = 0; z[:, 300] = -9000                       # no data left of column 300, a skewed partial column at 300
+    g = L.grey(L.window({13: z}, 13, 256, 256, 256, 256), L.metres(13, 2861 * 256, 256), 1.0); t = L.grey(L.window({13: HILL}, 13, 256, 256, 256, 256), L.metres(13, 2861 * 256, 256), 1.0)
+    assert (g[:, 46:] == t[:, 46:]).all() and (g[:, 44] == g[:, 45]).all() and abs(g[:, 45] - t[:, 45]).mean() < 6 and (g[:, :40] == 180).all()
+
+
 def test_enlarged_and_http():
     G = {13: HILL}; c = sqlite3.connect(L.db_path()); c.execute('CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)'); c.execute('CREATE TABLE tile (id INTEGER PRIMARY KEY, data BLOB NOT NULL)')
     for x in range(4428, 4432):

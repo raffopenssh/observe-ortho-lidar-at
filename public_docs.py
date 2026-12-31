@@ -989,6 +989,15 @@ GET /api/v1/heightfield?bbox=…[&cell=25][&landcover=1]
     Where a value lies (row r, column c, both from 0, bbox = w,s,e,n): lat_mid = (s + n) / 2;
     lon = w + c * cell_m / (111320 * cos(lat_mid)); lat = n - r * cell_m / 110540. Do not spread the cells evenly over the
     bbox: the last row and column lie up to one cell beyond it, which puts heights several metres off their place.
+Small terrain forms per res-12 cell, from the 1 m terrain model (signs, not proof of man-made features):
+    bench_pct, ditch_pct, hollow_pct (u8, % of the cell, 255 = no terrain), micro_cm (u16, cm, 65535 = no terrain).
+    Columns of the bins, blocks and the sample, e.g. /api/v1/cells/sample?res=10&format=bin&fields=bench_pct,micro_cm; there once
+    /api/v1/cells/dict -> bins.fields lists them. Not in format=json / columns / h3b and not in the res-9 national table.
+    bench_pct: level strips 2.5-12 m wide, own slope under 10 deg, surroundings (31 m window) over 15 deg: tracks, terraces.
+    ditch_pct: narrow hollows at least 0.3 m deep, at most 8 m wide, at least 25 m long: ditches, sunken tracks, also small gullies.
+    hollow_pct: closed hollows (no outflow) at least 0.3 m deep somewhere: pits, sinkholes, but also fields behind a road bank.
+    micro_cm: RMS of the height above or below the mean of a 9 m radius. Measured across cell borders, then shared out to cells.
+
 GET /tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif
     1 m hillshade of Austria: 512 px AVIF tiles, z 12–16 (Leaflet: tileSize 512, zoomOffset -1), flat ground = 180, light from
     four directions so that cliffs stay readable. Transparent outside Austria (alpha), 204 = no tile there at all.

@@ -41,6 +41,16 @@ def test_lattice_and_store():
     assert (u[a] == par).all() and (q == p).all() and all((back[n_] == cols[n_][o]).all() for n_ in cols)
 
 
+def test_table():
+    import os, sqlite3, tempfile                                             # noqa: E401
+    d = Path(tempfile.mkdtemp()); os.environ['TERRAIN_TILES_DIR'] = str(d); os.environ['TERRAIN_CELLS_DB'] = str(d / 'h3.sqlite'); r = np.random.default_rng(1); ids = np.array([h3.str_to_int(x) for x in h3.grid_disk(h3.latlng_to_cell(47.5, 15.0, 12), 60)], np.uint64)
+    cols = {n: r.integers(0, 101 if t is np.uint8 else 65000, ids.size).astype(t) for n, t, _ in C.COLS}; half = r.random(ids.size) < 0.5; s = sqlite3.connect(C.raw_path()); s.execute('CREATE TABLE unit (id INTEGER PRIMARY KEY, data BLOB, error TEXT)')
+    for k, m in ((1, half), (2, ~half)):
+        s.execute('INSERT INTO unit VALUES (?,?,NULL)', (k, C.pack(ids[m], {n: v[m] for n, v in cols.items()})))
+    s.execute('INSERT INTO unit VALUES (3,NULL,NULL)'); s.commit(); doc = C.merge(3); assert doc['cells'] == ids.size and C.table()['version'] == doc['version']
+    q = r.permutation(ids.size)[:500]; g = C.lookup(ids[q], [n for n, _, _ in C.COLS]); assert all((g[n] == cols[n][q]).all() for n in g); far = C.lookup(np.array([h3.str_to_int(h3.latlng_to_cell(48.5, 16.0, 12))], np.uint64), ['micro_cm']); assert far == {'micro_cm': np.array([65535])}
+
+
 if __name__ == '__main__':
     for k_, f_ in list(globals().items()):
         if k_.startswith('test_'):

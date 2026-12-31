@@ -63,6 +63,7 @@ import tree_qa as _tree_qa
 import als_years as _als_years
 import ne_pos_fix as _pos_fix
 import mem_lru as _mem_lru
+import terrain_cells as _terrain_cells
 
 log = logging.getLogger('cells_bins')
 
@@ -150,6 +151,15 @@ for _name, (_sf, _kind) in ca.OBS_PUBLIC.items():
         _nd = None
     _f(_name, _dts, ca.UNITS.get(_name) or next((u for k, u in ca.UNITS.items() if _name in k.split('/')), ''),
        _nd, 'NEO1 row field, quantised as in format=columns', 'neo1')
+
+# --- 1 m terrain signs (terrain_cells.py): looked up when asked for, never part of a stored bin; only there with their table
+TERRAIN_1M: tuple = ()
+if _terrain_cells.table():
+    _f('bench_pct', 'u8', '%', U8_UNK, 'share of the cell on level strips 2.5-12 m wide in steep ground (tracks, terraces); a sign, not proof', 'dtm1m')
+    _f('ditch_pct', 'u8', '%', U8_UNK, 'share in narrow hollows, >= 0.3 m deep, <= 8 m wide, >= 25 m long; a sign, not proof', 'dtm1m')
+    _f('hollow_pct', 'u8', '%', U8_UNK, 'share in closed hollows (no outflow) that are >= 0.3 m deep', 'dtm1m')
+    _f('micro_cm', 'u16', 'cm', U16_UNK, 'RMS height above / below the 9 m mean of the 1 m terrain model', 'dtm1m')
+    TERRAIN_1M = tuple(n for n, _, _ in _terrain_cells.COLS)
 
 NP_DT = {'u8': np.uint8, 'i8': np.int8, 'u16': np.dtype('<u2'), 'u32': np.dtype('<u4'), 'u64': np.dtype('<u8')}
 DEFAULT_FIELDS = ('obs', 'kg', 'terrain_src', 'elev_mean', 'slope_mean', 'slope_p90', 'aspect_deg',
@@ -271,7 +281,7 @@ def _base_gen(i: int, j: int, parts: list, stamps: list) -> str:
 
 
 def bin_etag(gen: str, fields: list[str], ids_enc: str) -> str:
-    rep = hashlib.sha256((','.join(fields) + '|' + ids_enc).encode()).hexdigest()[:8]
+    rep = hashlib.sha256((','.join(fields) + '|' + ids_enc + terrain_tok(fields)).encode()).hexdigest()[:8]
     return f'"b-{gen}-{rep}"'
 
 
@@ -280,7 +290,7 @@ def block_gen(gens: list[str]) -> str:
 
 
 def block_etag(gen: str, fields: list[str], ids_enc: str) -> str:
-    rep = hashlib.sha256((','.join(fields) + '|' + ids_enc).encode()).hexdigest()[:8]
+    rep = hashlib.sha256((','.join(fields) + '|' + ids_enc + terrain_tok(fields)).encode()).hexdigest()[:8]
     return f'"B-{gen}-{rep}"'
 
 
@@ -824,7 +834,22 @@ def building_error(bi: int, bj: int) -> 'ca.CellsError':
                          block=[bi, bj], retry_after_s=BUILD_RETRY_S)
 
 
+def terrain_tok(fields) -> str:
+    """Joins the ETag / file name of answers with 1 m terrain columns; '' for all others, so those stay as they are."""
+    return '|t1m:' + _terrain_cells.table()['version'] if any(f in TERRAIN_1M for f in fields) else ''
+
+
 def load_bin(i: int, j: int, *, rebuild: bool = False, need=None, build: bool = True) -> tuple[dict, 'OrderedDict[str, np.ndarray]', dict]:
+    """``_load_bin`` plus the 1 m terrain columns in *need* (looked up, not stored)."""
+    t = [f for f in need or () if f in TERRAIN_1M]; hdr, cols, inp = _load_bin(i, j, rebuild=rebuild, need=[f for f in need or () if f not in t], build=build)
+    if t:
+        cols = OrderedDict(cols); v = _terrain_cells.lookup(cols['id'], t)
+        for f in t:
+            cols[f] = np.ascontiguousarray(v[f].astype(NP_DT[FIELDS[f]['dtype']]))
+    return hdr, cols, inp
+
+
+def _load_bin(i: int, j: int, *, rebuild: bool = False, need=None, build: bool = True) -> tuple[dict, 'OrderedDict[str, np.ndarray]', dict]:
     """Current blob for a bin: memory → disk (if its gen matches) → build.
     Returns (hdr, cols, inputs).  A blob of an older algo is accepted (its
     columns are byte-identical) unless a column in ``need`` is absent from it —
