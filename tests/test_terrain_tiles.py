@@ -72,7 +72,7 @@ def test_unit_store_http():
         return
     app = Flask('t'); app.register_blueprint(X.bp); q = app.test_client()
     j = q.get('/tiles/slope-1m.json').get_json(); assert j['status'] == {'ready': False, 'complete': False} and q.get('/tiles/slope-1m/12/%d/%d.webp' % U).status_code == 204
-    for name, e in (('slope-1m', 'webp'), ('traces-1m', 'webp')):
+    for name, e in (('slope-1m', 'webp'), ('traces-1m', 'avif')):
         assert [sum(i >> 40 == z for i, _ in r[name]) for z in range(12, 17)] == [1, 4, 16, 64, 256]
         c = X._open_rw(name)
         with c:

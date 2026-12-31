@@ -8,7 +8,7 @@ Alpha is exactly 0 or 255 (AVIF: lossless alpha), cut on the same outline and th
 |---|---|---|---|
 | Zoom | 7-13 (z 13 = 6.45 m) | 12-16 | 12-16 |
 | Pixels | terrain-RGB, 0.1 m | 6 classes, exact colours | 150 + 40 d / (s + 0.10 m), 0..254 |
-| Stored and served | lossless WebP | stored as class code (`class_codec.c`, half the bytes of lossless WebP), served as lossless WebP | WebP q30 (3-5 greys from the exact value) |
+| Stored and served | lossless WebP | stored as class code (`class_codec.c`, half the bytes of lossless WebP), served as lossless WebP | AVIF q37 (1.8-3 greys from the exact value; a third smaller than WebP q30 and closer); WebP q90 on request for QGIS |
 
 One WebP per tile; `tiles` and `tiles_webp` hold the same address.  Year-long caching only with the current `?v=`.
 
@@ -64,3 +64,7 @@ Install like hillshade_1m: copy, `--check` with `TERRAIN_TILES_DIR`, then `mv` i
 slope classes; both are compiled once into `~/.cache/srtm_c`. Checked on 31 Dec 2026 against two stored units: all slope and traces tiles and all cell
 columns identical; the flat hillshade greys differ by 1 in 0.01-0.15 % of the pixels before AVIF. CPU per unit about 53 -> 26 s (rock) and 89 -> 51 s (flat land), measured on different units of the same kind.
 Test: `python3 tests/test_terrain_fast.py`.
+
+Encoders since 31 Dec 2026, 07:00 UTC: traces AVIF q37, flat hillshade tiles AVIF in finer quality steps, both speed 6 with `tune=psnr`, `aq-mode=0`, `deltaq-mode=0`.
+Same accuracy rule for the flat tiles (99 % within 1 grey), 28 % fewer bytes at z 16 and half at z 12-15. `TERRAIN_AVIF_SPEED=8` halves the encoding time for 15-20 % more bytes.
+Units built before hold traces as WebP q30; `/tiles/traces-1m/...avif` then answers with `image/webp`.

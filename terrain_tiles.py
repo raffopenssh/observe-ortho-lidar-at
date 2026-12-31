@@ -31,7 +31,7 @@ import numpy as np
 import terrain_fast as tf
 from flask import Blueprint, Response, jsonify, request
 
-from hillshade_1m import BLOCK, BOUNDS, T, ZU, _SCHEMA, tid, units, webp as _avif_webp
+from hillshade_1m import BLOCK, BOUNDS, T, ZU, _SCHEMA, tid, units
 
 log = logging.getLogger('terrain_tiles')
 bp = Blueprint('terrain_tiles', __name__)
@@ -42,7 +42,9 @@ COLOURS = ('#dee2d6', '#acca96', '#eede84', '#eea64e', '#d0583c', '#80305c')
 R_MEAN, R_VAR = 9, 36           # m, radii of the mean and of the RMS
 GAIN, FLOOR = 40, 0.10          # grey per s; m (0.05 shows plough lines in the plains, 0.20 loses fine tracks)
 MARGIN = R_MEAN + R_VAR + 3     # m
-Q_TRACES = 30                   # WebP; mean error 2.3 greys in the Marchfeld, 3.4 in hills and rock (30 Dec 2026)
+Q_TRACES = 37                   # AVIF, one third smaller than the approved WebP q30 and closer to the exact greys in every measure (31 Dec 2026)
+SPEED = int(os.environ.get('TERRAIN_AVIF_SPEED') or 6)          # 8: 15-20 % larger, half the time; same accuracy
+PSNR = {'tune': 'psnr', 'aq-mode': '0', 'deltaq-mode': '0'}     # bytes where the error is, not where an eye would look
 SEA = 100_000                   # terrain-RGB of 0 m, under transparent pixels
 SRC_HEIGHT = 'DTM/2'            # 4 m overviews
 MIN_FREE = 8e9                  # bytes of disk: below it a build stops (and goes on at the next start)
@@ -54,11 +56,11 @@ SETS = {
     'slope-1m': {'algo': 'sl-1', 'z': (12, 16), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'slope 1 m',
                  'extra': {'native_resolution_m': 1, 'classes': [{'from': a, 'to': b, 'colour': c} for a, b, c in zip((0, *LIMITS), (*LIMITS, None), COLOURS)],
                            'method': 'Horn 3x3 on the 1 m DTM, degrees; lower zooms: mean of the degrees, then classified'}},
-    'traces-1m': {'algo': 'tr-1', 'z': (12, 16), 'ext': 'webp', 'tiles': 'webp', 'qgis': 'webp', 'title': 'terrain traces 1 m',
+    'traces-1m': {'algo': 'tr-1', 'z': (12, 16), 'ext': 'avif', 'tiles': 'avif', 'qgis': 'webp', 'title': 'terrain traces 1 m',
                   'extra': {'native_resolution_m': 1, 'encoding': {'flat': 150, 'formula': f'150 + {GAIN} * d / (s + {FLOOR} m), 0..254', 'd': f'DTM minus its mean in a {R_MEAN} m radius',
                                                                    's': f'RMS of d in a {R_VAR} m radius'}}},
 }
-SETS['traces-1m']['algo'] += f'.{GAIN}.{FLOOR}.{Q_TRACES}'
+SETS['traces-1m']['algo'] += f'.{GAIN}.{FLOOR}.a{Q_TRACES}'
 
 
 # === SECTION: pixels (pure) ===
@@ -130,6 +132,11 @@ def _rgba(rgb: np.ndarray, a: np.ndarray):
     return Image.fromarray(rgb if a.all() else np.dstack([rgb, a.astype(np.uint8) * 255]))
 
 
+def _la(g: np.ndarray, a: np.ndarray):
+    from PIL import Image
+    return Image.fromarray(g) if a.all() else Image.merge('LA', (Image.fromarray(g), Image.fromarray(a.astype(np.uint8) * 255)))
+
+
 def encode(name: str, v: np.ndarray, a: np.ndarray) -> bytes | None:
     """The stored tile; None = nothing in it.  Alpha is 0 or 255 in every set."""
     from PIL import Image
@@ -137,7 +144,7 @@ def encode(name: str, v: np.ndarray, a: np.ndarray) -> bytes | None:
         return None
     b = io.BytesIO()
     if name == 'traces-1m':
-        g = np.round(np.where(a, v, 150)).astype(np.uint8); _rgba(np.dstack([g] * 3), a).save(b, 'webp', quality=Q_TRACES, method=4, alpha_quality=100)
+        g = np.round(np.where(a, v, 150)).astype(np.uint8); _la(g, a).save(b, 'avif', quality=Q_TRACES, speed=SPEED, max_threads=1, advanced=PSNR if a.all() else {**PSNR, **ALPHA})
     elif name == 'slope-1m':
         return tf.pack_classes(tf.classes(v, a, LIMITS))         # half the bytes of lossless WebP, which is made on request (slope_webp)
     else:
@@ -162,9 +169,19 @@ def _png(b: bytes) -> bytes:
     return o.getvalue()
 
 
+@functools.lru_cache(256)
+def _traces_webp(b: bytes) -> bytes:
+    """For programs without AVIF (QGIS): high quality, so that the second lossy step adds next to nothing."""
+    from PIL import Image
+    im = Image.open(io.BytesIO(b)); o = io.BytesIO(); im.convert('RGBA' if 'A' in im.mode else 'RGB').save(o, 'WEBP', quality=90, method=2, alpha_quality=100)
+    return o.getvalue()
+
+
 def convert(name: str, b: bytes, ext: str) -> bytes:
     have = SETS[name]['ext']; b = slope_webp(b) if b[:2] == tf.MAGIC else b
-    return b if ext == have else _png(b) if ext == 'png' else _avif_webp(b)
+    if name == 'traces-1m' and b[:4] == b'RIFF':         # units from before 31 Dec 2026, 07:00: WebP q30
+        return b
+    return b if ext == have else _png(b) if ext == 'png' else _traces_webp(b)
 
 
 # === SECTION: build ===
@@ -260,11 +277,11 @@ def flat_error(g: np.ndarray, a: np.ndarray, d: np.ndarray, sm=None) -> tuple:
 def encode_flat(g: np.ndarray, a: np.ndarray, start: int = 1) -> tuple:
     """(AVIF, step) with 99 % of the pixels within 1 grey, smooth level ground 99.8 %; the lowest quality of QF that does it."""
     from PIL import Image
-    im = Image.fromarray(g) if a.all() else Image.merge('LA', (Image.fromarray(np.where(a, g, 180).astype(np.uint8)), Image.fromarray(a.astype(np.uint8) * 255))); seen = {}; sm = _level(g, a)
+    im = _la(np.where(a, g, 180).astype(np.uint8), a); seen = {}; sm = _level(g, a)
 
     def go(k):
         if k not in seen:
-            b = io.BytesIO(); im.save(b, 'avif', quality=QF[k], speed=8, max_threads=1, **({} if a.all() else {'advanced': ALPHA})); q = Image.open(io.BytesIO(b.getvalue())); e, f = flat_error(g, a, np.asarray(q if q.mode == 'RGB' else q.convert('RGB'))[..., 0], sm); seen[k] = (b.getvalue(), e <= 0.01 and f <= 0.002)
+            b = io.BytesIO(); im.save(b, 'avif', quality=QF[k], speed=SPEED, max_threads=1, advanced=PSNR if a.all() else {**PSNR, **ALPHA}); q = Image.open(io.BytesIO(b.getvalue())); e, f = flat_error(g, a, np.asarray(q if q.mode == 'RGB' else q.convert('RGB'))[..., 0], sm); seen[k] = (b.getvalue(), e <= 0.01 and f <= 0.002)
         return seen[k][1]
     k = start
     if go(k):
@@ -277,7 +294,7 @@ def encode_flat(g: np.ndarray, a: np.ndarray, start: int = 1) -> tuple:
     return seen[k][0], k
 
 
-QF = (75, 82, 88, 92, 95, 97, 100)
+QF = (75, 82, 85, 88, 90, 92, 94, 95, 96, 97, 98, 99, 100)
 ALPHA = {'a:end-usage': 'q', 'a:cq-level': '0', 'a:lossless': '1'}
 
 
@@ -304,7 +321,7 @@ def shade_block(R, x: int, y: int) -> tuple:
 class _Flat:
     """The flat tiles of one unit."""
     def __init__(self, read, ux, uy):
-        self.read, self.u, self.k, self.out, self.n = read, (ux, uy), 1 << (16 - ZU), [], 2
+        self.read, self.u, self.k, self.out, self.n = read, (ux, uy), 1 << (16 - ZU), [], 6
         self.low = {}; self.level = np.zeros((self.k // BLOCK,) * 2)
 
     def _tiles(self, g, a, z, x, y, down):
@@ -656,7 +673,7 @@ def tile(name, z, x, y, ext):
     h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('' if ext == q['ext'] else '-' + ext[0]) + '"'
     if request.headers.get('If-None-Match') == h['ETag']:
         return Response(status=304, headers=h)
-    return Response(convert(name, b, ext), mimetype=f'image/{ext}', headers=h)
+    return Response(b := convert(name, b, ext), mimetype='image/webp' if b[:4] == b'RIFF' else f'image/{ext}', headers=h)
 
 
 @bp.route(f'/tiles/{_NAMES}.json')
