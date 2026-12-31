@@ -516,9 +516,10 @@ def build(names, workers: int = 2, only=None) -> dict:
     if names == ('height',):
         wk = sqlite3.connect(work_path(), timeout=60); wk.execute('CREATE TABLE IF NOT EXISTS unit (id INTEGER PRIMARY KEY, data BLOB NOT NULL)'); wk.commit()
     have = set.intersection(*({r[0] for r in c.execute('SELECT id FROM unit')} for c in db.values()))
-    todo = sorted((u for u in want if tid(ZU, *u) not in have), key=morton); groups = {}
+    again = set.intersection(*({r[0] for r in c.execute('SELECT id FROM unit_old')} if c.execute('SELECT 1 FROM sqlite_master WHERE name="unit_old"').fetchone() else set() for c in db.values()))
+    todo = sorted((u for u in want if tid(ZU, *u) not in have), key=lambda u: (tid(ZU, *u) in again, morton(u))); groups = {}          # unit_old: there already with older encoders, done again last
     for u in todo:
-        groups.setdefault(morton(u) >> 4, []).append(u)         # 4 x 4 units
+        groups.setdefault((tid(ZU, *u) in again, morton(u) >> 4), []).append(u)         # 4 x 4 units
     groups = list(groups.values()); print(f'{"+".join(names)}: {len(want)} units, {len(todo)} to do', flush=True)
     with ProcessPoolExecutor(workers, mp_context=mp.get_context('spawn')) as ex:
         run = set()
