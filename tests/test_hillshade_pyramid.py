@@ -6,7 +6,7 @@
 import hashlib, os, sys, tempfile, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 T = tempfile.mkdtemp()
-os.environ.update(HILLSHADE_PYRAMID_DIR=T + '/pyr', TILE_DISK_CACHE_DIR=T + '/tc', GRID25_REGISTRATION=T + '/none',
+os.environ.update(HILLSHADE_LOW_DB=T + '/none.sqlite', HILLSHADE_PYRAMID_DIR=T + '/pyr', TILE_DISK_CACHE_DIR=T + '/tc', GRID25_REGISTRATION=T + '/none',
                   AUSTRIA_OUTLINE=T + '/nomask', GRID25_PATCH_DIR=T + '/patches')
 import numpy as np
 sys.modules['search_index'] = types.SimpleNamespace(

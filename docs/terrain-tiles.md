@@ -8,7 +8,7 @@ Alpha is exactly 0 or 255 (AVIF: lossless alpha), cut on the same outline and th
 |---|---|---|---|
 | Zoom | 7-13 (z 13 = 6.45 m) | 12-16 | 12-16 |
 | Pixels | terrain-RGB, 0.1 m | 6 classes, exact colours | 150 + 40 d / (s + 0.10 m), 0..254 |
-| Stored and served | lossless WebP | stored as class code (`class_codec.c`, half the bytes of lossless WebP), served as lossless WebP | AVIF q38, z 14 q40, z 12-13 q43 (on average no further from the exact greys than WebP q30 at any zoom, a third smaller at z 16); WebP q95 made from it on request for QGIS |
+| Stored and served | lossless WebP | stored as class code (`class_codec.c`, half the bytes of lossless WebP), served as lossless WebP | AVIF q38, z 14 q40, z 12-13 q43 (on average no further from the exact greys than WebP q30 at any zoom, a third smaller at z 16); WebP q95 made from it on request and kept in the tile disk cache (data/tile_cache) for QGIS |
 
 One WebP per tile; `tiles` and `tiles_webp` hold the same address.  Year-long caching only with the current `?v=`.
 

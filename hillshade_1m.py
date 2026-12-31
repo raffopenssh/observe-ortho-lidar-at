@@ -307,7 +307,10 @@ def tile(z, x, y, ext='avif'):
     h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('-w' if ext == 'webp' else '') + '"'
     if request.headers.get('If-None-Match') == h['ETag']:
         return Response(status=304, headers=h)
-    return Response(webp(b) if ext == 'webp' else b, mimetype=f'image/{ext}', headers=h)
+    if ext == 'webp':
+        from hillshade_tiles import kept
+        b = kept('hillshade-1m-webp', z, x, y, b, webp)
+    return Response(b, mimetype=f'image/{ext}', headers=h)
 
 
 @bp.route('/tiles/hillshade-1m.json')

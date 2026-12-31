@@ -674,7 +674,10 @@ def tile(name, z, x, y, ext):
     h['ETag'] = '"' + hashlib.blake2b(b, digest_size=8).hexdigest() + ('' if ext == q['ext'] else '-' + ext[0]) + '"'
     if request.headers.get('If-None-Match') == h['ETag']:
         return Response(status=304, headers=h)
-    return Response(b := convert(name, b, ext), mimetype='image/webp' if b[:4] == b'RIFF' else f'image/{ext}', headers=h)
+    if name == 'traces-1m' and ext == 'webp' and b[:4] != b'RIFF':          # a QGIS print asks for many at once
+        from hillshade_tiles import kept
+        b = kept('traces-1m-webp95', z, x, y, b, lambda s: convert(name, s, ext))
+    return Response(b := convert(name, b, ext) if b[:4] != b'RIFF' or ext != 'webp' else b, mimetype='image/webp' if b[:4] == b'RIFF' else f'image/{ext}', headers=h)
 
 
 @bp.route(f'/tiles/{_NAMES}.json')

@@ -117,6 +117,14 @@ def _disk_put(key: str, png: bytes) -> None:
         threading.Thread(target=_disk_trim, name='tile-disk-trim', daemon=True).start()
 
 
+def kept(kind: str, z: int, x: int, y: int, src: bytes, make) -> bytes:
+    """make(src), kept in the disk cache; the key holds a hash of src, so a replaced tile is never answered from an old copy."""
+    k = f'{kind}/{z}/{x}/{y}/{hashlib.blake2b(src, digest_size=8).hexdigest()}'; b = _disk_get(k)
+    if not b:
+        b = make(src); _disk_put(k, b)
+    return b
+
+
 def _disk_scan() -> list:
     out = []
     for root, _dirs, files in os.walk(DISK_DIR):
