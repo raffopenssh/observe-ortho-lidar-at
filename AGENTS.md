@@ -24,6 +24,10 @@ and setup: `README.md`. Security model: `SECURITY.md`.
 | off-file apices → added trees (height-aware twin rule `tw1`, system-added trees in the `/trees/bbox` `added` block) | `docs/tree-cell-assignment.md → Off-file apices` | `rebin_added.py`, `tools/rebin_twin_model.py`, `tests/test_rebin_added.py` |
 | tree contributors / moderation by reporter hash; machine-added trees as ordinary rows | `docs/tree-user.md` | `tree_mod.py`, `tests/test_tree_mod.py` |
 | linear noise in the tree apices | `docs/linear-noise.md` | `ne_linear.py`, `tests/test_ne_linear.py` |
+| overhead wires in the tree apices (OSM line corridors + 1 m surface, second source of linear noise) | `docs/linear-noise.md` | `wire_mask.py`, `ne_linear.py`, `tests/test_wire_mask.py` |
+| terrain tilesets height / slope-1m / traces-1m, cell columns from the 1 m DTM (prebuilt, one SQLite file each) | `docs/terrain-tiles.md` | `terrain_tiles.py`, `terrain_fast.py`, `terrain_cells.py`, `bev_blocks.py`, `tests/test_terrain_tiles.py` |
+| 1 m hillshade, prebuilt z 7-9 pyramid | `docs/hillshade-1m.md`, `docs/hillshade-seams.md` | `hillshade_1m.py`, `hillshade_low.py`, `hillshade_pyramid.py` |
+| 1 m measurement of the tree height risk (national run on a build machine, `--install`) | `docs/tree-slope-risk.md` | `tree_slope_build.py`, `tree_slope.py`, `tests/test_tree_slope.py` |
 | per-tree user species + user-added trees (versioned, via `/flags`; notes; same-tree `spurious` + `hint: crown` in `tree_crown.py`; sparse read-back on `/trees/bbox`, `/trees/taxa`) | `docs/tree-user.md` | `tree_user.py`, `tree_taxa.py` (species dictionary + resolver), `ne_trees._user_blocks` |
 | the Austria-wide processor, tiles, checkpoints, splitting | `docs/austria-processor.md` | `austria_processor.py`, `kg_splitter.py`, `tile_checkpoint_registry.py` |
 | director (single machine / `SRTM_PEERS`) | `docs/peer-director.md` | `peer_director.py` |
