@@ -133,7 +133,7 @@ def test_added_trees_national():
         return
     real = cn._added; cn._added = lambda: (np.zeros(0, ra.NAT_DT), '')
     try:
-        base = cn.plan(files); u = min((u for u in base if u['kind'] == 'k'), key=lambda u: files[u['kg']]['cells_n']); kg = u['kg']; t = _table(kg)
+        base = cn.plan(files); u = min((u for u in base if u['kind'] == 'k' and u['chunks']), key=lambda u: files[u['kg']]['cells_n']); kg = u['kg']; t = _table(kg)
         dup = np.isin(cn.parent_ids(t.ids, 10), u['dup']); j = np.flatnonzero(~dup)[[0, -1]]
         a = np.array([(t.ids[i], 0, 0, (200 << 10) | (50 << 18), int(kg)) for i in j], ra.NAT_DT)
         cn._added = lambda: (a, 'tok'); units = cn.plan(files); old = {v['id']: v['sig'] for v in base}
