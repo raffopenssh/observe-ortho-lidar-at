@@ -24,6 +24,7 @@ import numpy as np
 RES, PARENT = 12, 7
 NCH = 7 ** (RES - PARENT)                       # 16,807 children of a res-7 cell
 COLS = (('bench_pct', np.uint8, 255), ('ditch_pct', np.uint8, 255), ('hollow_pct', np.uint8, 255), ('micro_cm', np.uint16, 65535))
+RAW = COLS + (('hollow_deep_pct', np.uint8, 255),)          # unit blobs only: the part of hollow_pct that is itself >= 0.3 m deep (merge --deep)
 MARGIN = 130                                    # m read around a block: hollows and ditches up to about this size are seen whole
 
 
@@ -36,13 +37,14 @@ def _lib():
 
 # === SECTION: signs on the 1 m grid (pure) ===
 
-def hollows(z: np.ndarray, deep: float = 0.3) -> np.ndarray:
+def hollows(z: np.ndarray, deep: float = 0.3) -> tuple:
+    """(whole hollows that are *deep* somewhere, their deep part)."""
     from scipy.ndimage import label
     q = np.ascontiguousarray(np.round((z - z.min()) * 100).astype(np.int32)); w = np.empty_like(q); p = ctypes.c_void_p
     if _lib().flood(q.ctypes.data_as(p), w.ctypes.data_as(p), *q.shape, int(q.max()) + 2):
         raise MemoryError('flood')
     d = w - q; lb, n = label(d > 0, np.ones((3, 3))); ok = np.zeros(n + 1, bool); ok[lb[d >= round(deep * 100)]] = True; ok[0] = False
-    return ok[lb]
+    return ok[lb], d >= round(deep * 100)
 
 
 def _spread(a: np.ndarray, op) -> np.ndarray:
@@ -115,8 +117,8 @@ def block(pre: dict, box, own) -> tuple:
     two = lambda a: a[:R, :C].reshape(R // 2, 2, C // 2, 2).mean((1, 3), dtype=np.float32).ravel()          # noqa: E731
     E, N = np.meshgrid(box[0] + 0.5 + 2.0 * np.arange(C // 2), box[3] - 0.5 - 2.0 * np.arange(R // 2)); ids, X, Y, find, ll = lattice(E, N, math.hypot(R, C) / 2 - MARGIN + 40)
     at = find.grid(E[0], N[:, 0]).ravel(); g = at >= 0; cnt = lambda a: np.bincount(at[g], a[g], ids.size)         # noqa: E731
-    ok = two(~bad); n = cnt(ok); full = np.bincount(at[g], minlength=ids.size); mine = own(ll[:, 1], ll[:, 0], X, Y) & (full > 0); null = (n * 2 < full)[mine]; out = {}
-    for (name, t, no), a in zip(COLS, (benches(s), ditches(z), hollows(z), d * d)):
+    ok = two(~bad); n = cnt(ok); full = np.bincount(at[g], minlength=ids.size); mine = own(ll[:, 1], ll[:, 0], X, Y) & (full > 0); null = (n * 2 < full)[mine]; out = {}; hol, dp = hollows(z)
+    for (name, t, no), a in zip(RAW, (benches(s), ditches(z), hol, d * d, dp)):
         v = cnt(two(a) * ok)[mine] / np.maximum(n[mine], 1e-6); v = np.sqrt(v) * 100 if name == 'micro_cm' else v * 100
         out[name] = np.where(null, no, np.clip(np.round(v), 0, no - 1 if t is np.uint16 else 100)).astype(t)
     return ids[mine], out
@@ -136,13 +138,13 @@ def pos(ids: np.ndarray) -> tuple:
 def pack(ids: np.ndarray, cols: dict) -> bytes:
     o = np.argsort(ids); par, p = pos(ids[o]); u, k = np.unique(par, return_inverse=True); q = k * NCH + p
     raw = np.array([len(u), len(q)], '<u4').tobytes() + u.astype('<u8').tobytes() + np.diff(q, prepend=0).astype('<u4').view(np.uint8).reshape(-1, 4).T.tobytes()
-    return zlib.compress(raw + b''.join(cols[n][o].astype(np.dtype(t).newbyteorder('<')).tobytes() for n, t, _ in COLS), 6)
+    return zlib.compress(raw + b''.join(cols[n][o].astype(np.dtype(t).newbyteorder('<')).tobytes() for n, t, _ in RAW), 6)
 
 
 def unpack(b: bytes) -> tuple:
     b = zlib.decompress(b); nu, n = np.frombuffer(b, '<u4', 2); u = np.frombuffer(b, '<u8', nu, 8); at = 8 + 8 * int(nu)
     q = np.ascontiguousarray(np.frombuffer(b, np.uint8, 4 * n, at).reshape(4, -1).T).view('<u4').ravel().astype(np.int64).cumsum(); at += 4 * int(n); out = {}
-    for name, t, _ in COLS:
+    for name, t, _ in RAW:
         d = np.dtype(t).newbyteorder('<'); out[name] = np.frombuffer(b, d, n, at); at += int(n) * d.itemsize
     return u, q // NCH, q % NCH, out
 
@@ -163,8 +165,8 @@ def _planes(cols: dict) -> bytes:
     return b''.join(cols[n].tobytes() if t is np.uint8 else cols[n].astype('<u2').view(np.uint8).reshape(-1, 2).T.tobytes() for n, t, _ in COLS)
 
 
-def merge(units_total: int) -> dict:
-    """Unit blobs -> table, written beside and renamed when whole."""
+def merge(units_total: int, deep: bool = False) -> dict:
+    """Unit blobs -> table, written beside and renamed when whole.  *deep*: hollow_pct counts only what is itself >= 0.3 m deep."""
     import json
     import sqlite3
     import time
@@ -181,13 +183,13 @@ def merge(units_total: int) -> dict:
         for u, a, b in c.execute('SELECT u, a, b FROM piece WHERE p=?', (p,)).fetchall():
             _, _, q, cols = get(u); q = q[a:b]; seen[q] += 1
             for n_ in full:
-                full[n_][q] = cols[n_][a:b]
+                full[n_][q] = cols['hollow_deep_pct' if deep and n_ == 'hollow_pct' else n_][a:b]
         dup += int((seen > 1).sum()); cells += int((seen > 0).sum()); c.execute('INSERT INTO cell7 VALUES (?,?)', (p, zlib.compress(_planes(full), 6)))
         for n_, _, no in COLS:
             v = full[n_][full[n_] != no]; stat[n_][0] += v.size; stat[n_][1] += int((v > 0).sum())
     if dup:
         raise SystemExit(f'{dup} cells came from two blocks')
-    c.execute('DROP TABLE piece'); doc = {'cells': cells, 'with_value': {k: v[0] for k, v in stat.items()}, 'above_zero': {k: v[1] for k, v in stat.items()}, 'built_at': int(time.time())}
+    c.execute('DROP TABLE piece'); doc = {'hollow_pct': 'deep part' if deep else 'whole hollow', 'cells': cells, 'with_value': {k: v[0] for k, v in stat.items()}, 'above_zero': {k: v[1] for k, v in stat.items()}, 'built_at': int(time.time())}
     doc['version'] = f'{zlib.crc32(json.dumps(doc, sort_keys=True).encode()):08x}'; c.execute('INSERT INTO meta VALUES (?,?)', ('doc', json.dumps(doc))); c.commit(); c.execute('VACUUM'); c.close(); os.replace(part, table_path())
     return doc
 
@@ -233,5 +235,5 @@ def lookup(ids: np.ndarray, names) -> dict:
 if __name__ == '__main__':
     import argparse
     import json
-    a = argparse.ArgumentParser(description=__doc__.split('\n')[0]); a.add_argument('--merge', type=int, metavar='UNITS', help='unit blobs -> table; UNITS = 2125 for Austria'); o = a.parse_args()
-    print(json.dumps(merge(o.merge) if o.merge else table(), indent=1))
+    a = argparse.ArgumentParser(description=__doc__.split('\n')[0]); a.add_argument('--merge', type=int, metavar='UNITS', help='unit blobs -> table; UNITS = 2125 for Austria'); a.add_argument('--deep', action='store_true', help='hollow_pct: only the part >= 0.3 m deep'); o = a.parse_args()
+    print(json.dumps(merge(o.merge, o.deep) if o.merge else table(), indent=1))

@@ -358,7 +358,7 @@ def unit_1m(ux: int, uy: int, read=None, more: bool = True) -> dict:
         out[n] += cut(n, low[n], A, 13, ux * 2, uy * 2, ZU)[0]
     if more:
         out['flat'] = flat.finish(done); out['cells_error'] = err
-        out['cells'] = None if err or not ids else tc.pack(np.concatenate(ids), {n: np.concatenate([c[n] for c in cols]) for n, _, _ in tc.COLS})
+        out['cells'] = None if err or not ids else tc.pack(np.concatenate(ids), {n: np.concatenate([c[n] for c in cols]) for n, _, _ in tc.RAW})
     return out
 
 
