@@ -137,6 +137,7 @@ assert 'sidecar dtm 1/4 (3 re-read)' in dl[1] and 'pre-sidecar' in dl[1]
 kl = q.key_lines('00001_json_v2')
 assert kl[0].startswith('qc key 00001_json_v2: product 00001 (parent) state open') and any('tile 4' in l and 'unmeasured' in l for l in kl), kl[:3]
 assert 'no ledger rows' in q.key_lines('99999')[-1]
+assert set(q.FAULTS) == set(q._SHORT), 'fault class without a short name'
 print('ok text')
 
 # 5) idempotent + skipped when no input changed + atomically replaced

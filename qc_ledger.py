@@ -921,7 +921,7 @@ def _ro(db_path=None):
     return c
 
 
-_SHORT = {'pos_shift': 'pos', 'pos_sweep_unit': 'pos_sweep', 'apex_frame_pair': 'apex_pair', 'apex_unserved': 'apex_added',
+_SHORT = {'tile_blend': 'blend', 'pos_shift': 'pos', 'pos_sweep_unit': 'pos_sweep', 'apex_frame_pair': 'apex_pair', 'apex_unserved': 'apex_added',
           'apex_invariant': 'apex_inv', 'grid25_stale': 'g25_stale', 'grid25_edge': 'g25_edge', 'grid25_shift': 'g25_shift',
           'grid25_mixed': 'g25_mixed', 'label_mix': 'label_mix', 'layer_gap': 'layer_gap', 'linear_noise': 'linear', 'height_slope': 'slope', 'dsm_void': 'dsm_void',
           'regenerated': 'regen'}
