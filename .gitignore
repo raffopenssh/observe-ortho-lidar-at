@@ -83,3 +83,9 @@ data/slope_1m.sqlite*
 data/traces_1m.sqlite*
 data/tree_slope_peer.sqlite*
 data/height_z13_cm.sqlite*
+data/border.log
+data/flat.log
+data/night_notes.log
+data/hillshade_flat.sqlite*
+data/hillshade_low.sqlite*
+data/terrain_cells*.sqlite*

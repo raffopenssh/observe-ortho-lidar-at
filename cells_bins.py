@@ -157,7 +157,7 @@ TERRAIN_1M: tuple = ()
 if _terrain_cells.table():
     _f('bench_pct', 'u8', '%', U8_UNK, 'share of the cell on level strips 2.5-12 m wide in steep ground (tracks, terraces); a sign, not proof', 'dtm1m')
     _f('ditch_pct', 'u8', '%', U8_UNK, 'share in narrow hollows, >= 0.3 m deep, <= 8 m wide, >= 25 m long; a sign, not proof', 'dtm1m')
-    _f('hollow_pct', 'u8', '%', U8_UNK, 'share in closed hollows (no outflow) that are >= 0.3 m deep', 'dtm1m')
+    _f('hollow_pct', 'u8', '%', U8_UNK, 'share in closed hollows (no outflow), counting only what is itself >= 0.3 m deep', 'dtm1m')
     _f('micro_cm', 'u16', 'cm', U16_UNK, 'RMS height above / below the 9 m mean of the 1 m terrain model', 'dtm1m')
     TERRAIN_1M = tuple(n for n, _, _ in _terrain_cells.COLS)
 

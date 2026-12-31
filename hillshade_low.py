@@ -43,6 +43,7 @@ def lat_rows(z: int, y0: int, n: int) -> np.ndarray:
     return np.degrees(np.arctan(np.sinh(math.pi * (1 - 2 * (y0 + 0.5 + np.arange(n)) / (T << z)))))
 
 
+# the map client recognises this set by the word "azimuths" in the JSON field encoding.light (hillshade_tiles._low_json): keep it
 PAD = 4                      # pixels read around a tile
 
 

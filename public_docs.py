@@ -995,7 +995,7 @@ Small terrain forms per res-12 cell, from the 1 m terrain model (signs, not proo
     /api/v1/cells/dict -> bins.fields lists them. Not in format=json / columns / h3b and not in the res-9 national table.
     bench_pct: level strips 2.5-12 m wide, own slope under 10 deg, surroundings (31 m window) over 15 deg: tracks, terraces.
     ditch_pct: narrow hollows at least 0.3 m deep, at most 8 m wide, at least 25 m long: ditches, sunken tracks, also small gullies.
-    hollow_pct: closed hollows (no outflow) at least 0.3 m deep somewhere: pits, sinkholes, but also fields behind a road bank.
+    hollow_pct: the part of closed hollows (no outflow) that is itself at least 0.3 m deep: pits, sinkholes, also deep spots behind road banks.
     micro_cm: RMS of the height above or below the mean of a 9 m radius. Measured across cell borders, then shared out to cells.
 
 GET /tiles/hillshade-1m/{{z}}/{{x}}/{{y}}.avif

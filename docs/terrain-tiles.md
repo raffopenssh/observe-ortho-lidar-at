@@ -34,8 +34,10 @@ transaction and give a new `status.version`.
 bench_pct, ditch_pct, hollow_pct, micro_cm per H3 res-12 cell, in `data/terrain_cells.sqlite`, one blob per z 12 unit. Rules: head of the file.
 Signs, not proof. Null = less than half of the cell has terrain data. Hollows wider than about 130 m at a block edge may be missed.
 When they fail, the tiles of that unit are still stored (`unit.error`).
+hollow_pct is version B: only the part that is itself 0.3 m deep. The unit blobs also hold A, the whole hollow: keep
+`terrain_cells.sqlite`; `--merge` without `--deep` gives A.
 
-Delivery: `python3 terrain_cells.py --merge 2125` writes `data/terrain_cells_h3.sqlite` (one row per res-7 cell). `cells_bins.load_bin` looks
+Delivery: `python3 terrain_cells.py --merge 2125 --deep` writes `data/terrain_cells_h3.sqlite` (one row per res-7 cell). `cells_bins.load_bin` looks
 the columns up when a bin, block or sample asks for them; stored bins, their generation and all other ETags stay as they are. Without the
 file the columns do not exist. A new file needs a restart of the web server; the sample is then rebuilt by the next prewarm.
 

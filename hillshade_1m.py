@@ -299,7 +299,7 @@ def tile(z, x, y, ext='avif'):
     try:
         b = get(z, x, y)
     except sqlite3.Error as e:
-        log.warning('hillshade_1m: %s', e); r = jsonify({'error': 'store unavailable'}); r.status_code = 503; r.headers['Retry-After'] = '60'
+        log.warning('hillshade_1m: %s', e); r = jsonify({'error': 'store unavailable'}); r.status_code = 503; r.headers['Retry-After'] = '60'; r.headers['Access-Control-Allow-Origin'] = '*'
         return r
     h = {'Access-Control-Allow-Origin': '*', 'X-Resolution-M': '1', 'Cache-Control': CACHE if request.args.get('v') == _version() else 'public, max-age=300'}
     if b is None:

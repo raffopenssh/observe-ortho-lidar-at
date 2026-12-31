@@ -39,7 +39,7 @@ def test_enlarged_and_http():
     import hillshade_tiles as hs
     app = flask.Flask(__name__); app.register_blueprint(hs.bp); w = app.test_client(); u = '/tiles/hillshade/13/4429/2861.png?v=t1'
     c.execute('INSERT INTO meta VALUES (?,?)', ('doc', json.dumps({'complete': True, 'version': 't1', 'built_at': 0, 'exaggeration': {'13': 1.0}, 'zooms': {'13': {'tiles': 16}}}))); c.commit(); c.close(); os.utime(L.db_path(), (1, 1)); L._doc.cache_clear()
-    r = w.get(u); assert r.status_code == 200 and 'immutable' in r.headers['Cache-Control']; j = w.get('/tiles/hillshade.json').get_json(); assert j['status']['complete'] and j['tiles'][0].endswith('?v=t1') and j['encoding']['exaggeration'] == {'13': 1.0}
+    r = w.get(u); assert r.status_code == 200 and 'immutable' in r.headers['Cache-Control']; j = w.get('/tiles/hillshade.json').get_json(); assert 'azimuths' in j['encoding']['light']; assert j['status']['complete'] and j['tiles'][0].endswith('?v=t1') and j['encoding']['exaggeration'] == {'13': 1.0}
     im = lambda z, x, y: np.asarray(Image.open(io.BytesIO(w.get(f'/tiles/hillshade/{z}/{x}/{y}.png').data)).convert('L')).astype(int)             # noqa: E731
     for z in (14, 17):
         f = 1 << (z - 13); x, y = 4430 * f, 2862 * f; a, b, e, d = im(z, x - 1, y), im(z, x, y), im(z, x, y - 1), im(z, x, y)                      # across a z 13 tile corner
